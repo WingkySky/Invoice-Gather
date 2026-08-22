@@ -18,12 +18,22 @@ import db
 import engine
 
 # 用临时目录隔离，不污染真实 data/
+# 模块级重定向 db.* 全局变量；tearDownModule 恢复原值。
+# 不恢复会泄漏给后加载的模块（test_engine 等）：它们用 C 盘 tempfile 造 PDF、
+# 而 db.HERE 已被改成 C 盘临时目录，恰好掩盖 os.path.relpath 跨盘符崩溃，
+# 单独运行时才暴露——典型的"顺序依赖假绿"。
 _TMP = tempfile.mkdtemp(prefix="invhub_test_")
+_ORIG = {k: getattr(db, k) for k in ("HERE", "DATA_DIR", "DB_PATH", "PDF_DIR")}
 db.HERE = _TMP
 db.DATA_DIR = os.path.join(_TMP, "data")
 db.DB_PATH = os.path.join(db.DATA_DIR, "invoice_hub.db")
 db.PDF_DIR = os.path.join(db.DATA_DIR, "pdfs")
 db.init()
+
+
+def tearDownModule():
+    for k, v in _ORIG.items():
+        setattr(db, k, v)
 
 
 def _make_pdf(path, text):

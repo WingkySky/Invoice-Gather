@@ -104,6 +104,16 @@ class _PooledConnection(sqlite3.Connection):
             pass
         # 不释放底层句柄，连接随线程常驻复用
 
+    def really_close(self):
+        """真正关闭底层句柄（close 已被重写为假关闭）。仅连接池判定
+        DB_PATH 已变化、需要淘汰旧连接时调用；回滚未提交事务防数据丢失。"""
+        try:
+            if getattr(self, "in_transaction", False):
+                super().rollback()
+        except Exception:
+            pass
+        super().close()
+
 
 class ConnectionPool:
     """线程级连接池：同一线程多次取连接返回同一对象（单发票页 ~6 连接 → ~1）。
@@ -128,12 +138,22 @@ class ConnectionPool:
         return c
 
     def get_conn(self):
-        """返回当前线程复用的连接；同线程首次调用创建，之后复用同一对象。"""
+        """返回当前线程复用的连接；同线程首次调用创建，之后复用同一对象。
+        若模块级 DB_PATH 已变化（如测试把库切换到临时目录），淘汰旧连接并按新路径重建，
+        保证连接始终指向 DB_PATH 当前值。生产运行期 DB_PATH 不变，仅多一次字符串比较。"""
         existing = getattr(self._local, "conn", None)
         if existing is not None:
-            return existing
+            if getattr(self._local, "path", None) == DB_PATH:
+                return existing
+            try:
+                existing.really_close()
+            except Exception:
+                pass
+            with self._lock:
+                self._active -= 1
         c = self._create()
         self._local.conn = c
+        self._local.path = DB_PATH
         with self._lock:
             self._active += 1
             self._created += 1

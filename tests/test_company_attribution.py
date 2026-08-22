@@ -22,6 +22,9 @@ import api
 import hub
 
 # ---- 1. 重定向到临时库 ----
+# 本文件是脚本式测试（import 即执行完毕，无 TestCase），模块级重定向 db.* 后
+# 必须在结尾恢复，否则泄漏给后加载的测试模块。
+_orig_db_paths = {k: getattr(db, k) for k in ("DATA_DIR", "PDF_DIR", "DB_PATH")}
 _tmp = tempfile.mkdtemp(prefix="invhub_test_")
 db.DATA_DIR = os.path.join(_tmp, "data")
 db.PDF_DIR = os.path.join(_tmp, "pdfs")
@@ -176,6 +179,11 @@ check("CLI companies assign", '"ok": true' in out.lower(), out[:200])
 
 # ---- 汇总 ----
 print("\n==== 结果 ====")
+
+# 恢复 db.* 原值，避免泄漏给后加载的测试模块（本文件 import 即执行完毕）
+for _k, _v in _orig_db_paths.items():
+    setattr(db, _k, _v)
+
 if failures:
     print(f"失败 {len(failures)} 项: {failures}")
     sys.exit(1)

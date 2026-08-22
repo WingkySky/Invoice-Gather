@@ -12,6 +12,7 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
 import engine
+import db
 
 
 class ParseSinceExprTest(unittest.TestCase):
@@ -40,6 +41,11 @@ class _FakeIMAP:
     def __init__(self, uids):
         self._uids = " ".join(str(u) for u in uids).encode()
         self.fetched = []
+
+    def select(self, folder='"INBOX"'):
+        # engine 每次借到连接后会显式 SELECT 目标文件夹（_select_folder），
+        # 桩直接返回成功；第二个返回值是邮件数，与测试断言无关。
+        return "OK", [b"1"]
 
     def uid(self, cmd, *args):
         if cmd == "search":
@@ -166,6 +172,61 @@ class ParseInvoiceFilenameTest(unittest.TestCase):
         self.assertIsNone(engine.parse_invoice_filename("会议通知", account_id=1, email_id=2))
 
 
+class RemarkExtractionTest(unittest.TestCase):
+    """回归：全电发票竖排"备/注"标签的备注提取。
+
+    真实 bug（data/pdfs/upload/26112000003096808471.pdf）：备注内容位于竖排标签
+    上方，且与"收款人…复核人…"被 PDF 引擎合并进同一文本块。旧逻辑只向标签
+    下方找、且把含标签词的块整体排除，导致备注永远提取不到。"""
+
+    def _make_pdf(self, items, path):
+        """items: [(x, y, text), ...]，逐条插入文本，模拟发票版式。"""
+        doc = fitz.open()
+        page = doc.new_page()
+        for x, y, txt in items:
+            page.insert_text((x, y), txt, fontname="china-s")
+        doc.save(path)
+        doc.close()
+
+    def test_remark_above_vertical_label_with_payee_merged(self):
+        """备注在竖排标签上方，且与收款人/复核人同块 → 截断标签词后仍能提取。"""
+        d = tempfile.mkdtemp()
+        p = os.path.join(d, "inv.pdf")
+        self._make_pdf([
+            (60, 300, "20260724龙川医药;收款人:刘欣;    复核人:刘守艳"),
+            (30, 330, "备"),
+            (30, 350, "注"),
+        ], p)
+        info = engine.extract_fields_by_layout(p)
+        self.assertEqual(info.get("remark"), "20260724龙川医药;")
+
+    def test_remark_below_vertical_label(self):
+        """备注在竖排标签下方（传统版式）→ 旧有行为不回归。"""
+        d = tempfile.mkdtemp()
+        p = os.path.join(d, "inv.pdf")
+        self._make_pdf([
+            (30, 300, "备"),
+            (30, 320, "注"),
+            (60, 340, "订单号12345"),
+        ], p)
+        info = engine.extract_fields_by_layout(p)
+        self.assertEqual(info.get("remark"), "订单号12345")
+
+    def test_issuer_value_not_leaked_into_remark(self):
+        """开票人标签及其右侧的值（开票人姓名）不得混入备注。"""
+        d = tempfile.mkdtemp()
+        p = os.path.join(d, "inv.pdf")
+        self._make_pdf([
+            (30, 300, "备"),
+            (30, 320, "注"),
+            (60, 330, "备注内容ABC"),
+            (60, 400, "开票人："),
+            (120, 400, "张三"),
+        ], p)
+        info = engine.extract_fields_by_layout(p)
+        self.assertEqual(info.get("remark"), "备注内容ABC")
+
+
 class ExtractTextRobustnessTest(unittest.TestCase):
     """回归：单页 OCR 失败（Tesseract 未装 / 语言包缺失 / 新版 PyMuPDF API 变更）
     绝不能抛异常中断整封邮件乃至整账号的抓取，而应就地返回空串。"""
@@ -228,6 +289,17 @@ class InvoiceRecognitionGateTest(unittest.TestCase):
     这是用户反馈的第二个问题——之前只要邮件带 PDF 附件、且 PDF 里恰有一串 20 位数字，
     就会被当成发票入库（"只是因为它是 PDF"）。现在正文必须含发票强特征词，或文件名是
     发票格式，才视为发票。"""
+
+    def setUp(self):
+        # parse_pdf_to_invoice 里用 os.path.relpath(pdf_path, db.HERE) 算相对路径，
+        # Windows 跨盘符（tempfile 在 C:、项目在 D:）会直接 ValueError。
+        # 把 db.HERE 临时指向本用例的临时目录，tearDown 恢复。
+        self._tmp = tempfile.mkdtemp()
+        self._orig_here = db.HERE
+        db.HERE = self._tmp
+
+    def tearDown(self):
+        db.HERE = self._orig_here
 
     def _make_pdf(self, lines, path):
         doc = fitz.open()

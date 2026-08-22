@@ -6,6 +6,9 @@
 
 所有"哪些是发票""字段怎么提"都来自 rules.json / 账号表，不写死在代码里。
 """
+# 加载 .env 环境变量（AGNES_API_KEY 等，优先于系统环境）
+from dotenv import load_dotenv
+load_dotenv()
 import imaplib
 import email
 import ssl
@@ -47,6 +50,15 @@ TESSERACT_AVAILABLE = bool(_shutil.which("tesseract"))
 OCR_LANG = os.environ.get("INVOICE_HUB_OCR_LANG", "chi_sim+eng")
 # OCR 渲染 dpi，300 对发票这类小字号文档足够
 OCR_DPI = int(os.environ.get("INVOICE_HUB_OCR_DPI", "300"))
+
+# ----------------------------------------------------------- Agnes 云端 OCR 兜底
+# 当 Tesseract 未安装时，尝试通过 Agnes 多模态 API 识别扫描件/图片发票。
+# 环境变量：AGNES_API_KEY（必填）、AGNES_API_URL、AGNES_MODEL、AGNES_TIMEOUT、AGNES_MAX_RETRIES
+try:
+    import ocr_agnes as _agnes
+    AGNES_OCR_AVAILABLE = _agnes.is_available()
+except ImportError:
+    AGNES_OCR_AVAILABLE = False
 
 # 网易系邮箱（163/126/188/yeah）要求客户端发送 IMAP ID（RFC 2971）申报身份，
 # 否则 SELECT 时返回 "Unsafe Login. Please contact kefu@188.com for help"。
@@ -668,22 +680,30 @@ def extract_text_from_pdf(pdf_path):
                 break
         if not needs_ocr:
             return "".join(parts)
-        # 第二遍：OCR 兜底（扫描件）。Tesseract 不可用则直接返回空串。
-        if not TESSERACT_AVAILABLE:
-            log(f"[OCR] {os.path.basename(pdf_path)} 无文本层但 Tesseract 未安装，跳过")
-            return ""
-        log(f"[OCR] {os.path.basename(pdf_path)} 无文本层，启动 OCR（lang={OCR_LANG}, dpi={OCR_DPI}）")
-        parts = []
-        for page in doc:
+        # 第二遍：OCR 兜底（扫描件）。优先 Tesseract，不可用时走 Agnes 云端 OCR。
+        if TESSERACT_AVAILABLE:
+            log(f"[OCR] {os.path.basename(pdf_path)} 无文本层，启动本地 OCR（lang={OCR_LANG}, dpi={OCR_DPI}）")
+            parts = []
+            for page in doc:
+                try:
+                    tp = _ocr_textpage(page)
+                    if tp:
+                        # 新版 PyMuPDF(>=1.24) 的 TextPage 用 extractTEXT() 取文本，
+                        # 旧的 tp.get_text() / page.get_text(textpage=) 均已移除，调用会抛异常。
+                        parts.append(tp.extractTEXT())
+                except Exception as e:
+                    log(f"[OCR] 页面文本提取失败: {e}")
+            return "".join(parts)
+        elif AGNES_OCR_AVAILABLE:
+            log(f"[OCR] {os.path.basename(pdf_path)} 无文本层，走 Agnes 云端 OCR（Tesseract 未安装）")
             try:
-                tp = _ocr_textpage(page)
-                if tp:
-                    # 新版 PyMuPDF(>=1.24) 的 TextPage 用 extractTEXT() 取文本，
-                    # 旧的 tp.get_text() / page.get_text(textpage=) 均已移除，调用会抛异常。
-                    parts.append(tp.extractTEXT())
+                return _agnes.ocr_text_from_pdf(pdf_path)
             except Exception as e:
-                log(f"[OCR] 页面文本提取失败: {e}")
-        return "".join(parts)
+                log(f"[OCR] Agnes 云端 OCR 失败: {e}")
+                return ""
+        else:
+            log(f"[OCR] {os.path.basename(pdf_path)} 无文本层且 Tesseract 未安装、Agnes API Key 未配置，跳过")
+            return ""
     finally:
         try:
             doc.close()
@@ -752,6 +772,7 @@ def extract_fields_by_layout(pdf_path):
             return result
         page = doc[0]
         page_w = page.rect.width
+        page_h = page.rect.height
         mid_x = page_w / 2
         d = page.get_text("dict")
         blocks = _parse_dict_blocks(d)
@@ -763,6 +784,17 @@ def extract_fields_by_layout(pdf_path):
                 # 新版 PyMuPDF 的 TextPage 用 extractDICT() 取 dict（旧 tp= 关键字已移除）
                 d = tp.extractDICT()
                 blocks = _parse_dict_blocks(d)
+
+        # Tesseract 不可用时走 Agnes 云端 OCR（结构化字段直出，跳过布局解析）
+        if not blocks and AGNES_OCR_AVAILABLE:
+            log(f"[OCR-Layout] {os.path.basename(pdf_path)} 无文本块，走 Agnes 云端 OCR")
+            try:
+                agnes_result = _agnes.ocr_invoice_to_dict(pdf_path)
+                if agnes_result:
+                    result.update(agnes_result)
+                    return result  # Agnes 已输出完整字段，不再走布局解析
+            except Exception as e:
+                log(f"[OCR-Layout] Agnes 云端 OCR 失败: {e}")
 
         if not blocks:
             return result
@@ -860,7 +892,8 @@ def extract_fields_by_layout(pdf_path):
                     remark_label = zhu  # 以"注"块作为备注区域起点
                     break
 
-        # 若定位到备注标签，提取其下方/右侧的文本作为备注内容
+        # 若定位到备注标签，提取其附近（上方或下方）的文本作为备注内容。
+        # 全电发票版式中，备注内容可能出现在"备注"标签的上方或下方，需双向查找。
         if "remark" not in result and remark_label is not None:
             remark_y = remark_label["cy"]
             remark_x = remark_label["cx"]
@@ -868,24 +901,42 @@ def extract_fields_by_layout(pdf_path):
             label_words = ("开票人", "收款人", "复核人", "销货方", "销售方",
                            "购买方", "价税合计", "合计", "应税劳务",
                            "规格型号", "单价", "数量", "密码区")
-            # 标记需排除的块：含标签词的块 + 与其同行右侧的块（标签的值）
+            # 标签词同行右侧的块是标签的值（如"开票人："右侧的"章珍珍"），整体排除。
+            # 含标签词的块本身不整体排除——备注与"收款人…复核人…"常被 PDF 引擎合并成
+            # 同一块（真实全电发票常见），需按标签词截断、保留前半段备注内容。
             excluded = set()
             for o in blocks:
-                if any(w in o["text"] for w in label_words):
-                    excluded.add(id(o))
-                    for v in blocks:
-                        if v is o:
-                            continue
-                        if abs(v["cy"] - o["cy"]) < 8 and v["cx"] > o["cx"]:
-                            excluded.add(id(v))
-            below = [other for other in blocks
-                     if other is not remark_label
-                     and id(other) not in excluded
-                     and other["cy"] > remark_y
-                     and abs(other["cx"] - remark_x) < page_w * 0.5]
-            below.sort(key=lambda o: o["cy"])
-            if below:
-                result["remark"] = " ".join(o["text"].strip() for o in below)[:500]
+                if not any(w in o["text"] for w in label_words):
+                    continue
+                for v in blocks:
+                    if v is o:
+                        continue
+                    if abs(v["cy"] - o["cy"]) < 8 and v["cx"] > o["cx"]:
+                        excluded.add(id(v))
+
+            def _strip_label_tail(text):
+                cut = len(text)
+                for w in label_words:
+                    idx = text.find(w)
+                    if idx != -1:
+                        cut = min(cut, idx)
+                return text[:cut].strip()
+
+            # 双向查找：同时搜索标签上方和下方的候选块。
+            # 单字符块是竖排标签骨架（购/买/方/备/注…），不是内容，跳过。
+            candidates = []
+            for other in blocks:
+                if other is remark_label or id(other) in excluded:
+                    continue
+                txt = _strip_label_tail(other["text"].strip())
+                if len(txt) <= 1:
+                    continue
+                if (abs(other["cy"] - remark_y) < page_h * 0.15
+                        and abs(other["cx"] - remark_x) < page_w * 0.5):
+                    candidates.append((other["cy"], txt))
+            if candidates:
+                candidates.sort(key=lambda t: t[0])  # 按 y 排序保持阅读顺序
+                result["remark"] = " ".join(t for _, t in candidates)[:500]
 
         return result
     finally:
