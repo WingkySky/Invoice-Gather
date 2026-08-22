@@ -198,6 +198,27 @@ def _score_candidate(remark, row_date, merchant):
     return score
 
 
+# ----------------------------------------------------------- 未匹配原因
+def _unmatched_reason(row, candidates, date_range_days):
+    """生成未匹配行的可读原因，帮用户快速定位问题类别：
+    行数据不完整 / 无候选发票 / 日期范围内无候选发票 / 金额不匹配。"""
+    buyer = row.get("buyer")
+    row_date = _to_datetime(row.get("date"))
+    if row.get("amount") is None or row_date is None:
+        return "行数据不完整（缺发放日期或金额）"
+
+    buyer_candidates = [c for c in candidates if _buyer_match(c.get("buyer"), buyer)]
+    if not buyer_candidates:
+        return "无候选发票"
+
+    date_end = row_date + timedelta(days=date_range_days)
+    for c in buyer_candidates:
+        inv_date = _to_datetime(c.get("invoice_date"))
+        if inv_date is not None and row_date <= inv_date <= date_end:
+            return "金额不匹配"
+    return "日期范围内无候选发票"
+
+
 # ----------------------------------------------------------- 0. 多对一预扫描
 def find_reserved_rows(template_rows, candidates, config):
     """预扫描多对一组合，标记应"保留给多对一"的行，避免被第一轮一对一抢占。
@@ -207,7 +228,8 @@ def find_reserved_rows(template_rows, candidates, config):
 
     判定条件（同时满足）：
       1. 该行参与某个"同日同买方"的多对一组合（组合内各行发放日期相同）
-      2. 组合金额合计等于某张可用发票金额
+      2. 组合金额合计等于某张可用发票金额（发票日期在 [发放日, 发放日+date_range_days] 内，
+         与 match_many_to_one 的实际执行口径一致；日期范围外的发票凑不成真实组合）
       3. 该行自身金额恰好等于某张可用发票金额（即会被一对一抢走）
 
     满足以上条件的行加入 reserved_row_idxs，第一轮一对一将跳过它们。
@@ -216,6 +238,7 @@ def find_reserved_rows(template_rows, candidates, config):
     """
     max_combo_size = _cfg_get(config, "max_combo_size", 10)
     overwrite = _cfg_get(config, "overwrite", False)
+    date_range_days = _cfg_get(config, "date_range_days", 30)
 
     # 待匹配行按 buyer 分组（跳过已有发票号且不覆盖的行）
     groups = {}
@@ -229,17 +252,21 @@ def find_reserved_rows(template_rows, candidates, config):
     if not groups:
         return set()
 
-    # 收集每个 buyer 下的可用发票金额集合
-    buyer_inv_amounts = {}
+    # 收集每个 buyer 下的候选发票（预解析日期）
+    buyer_invoices = {}
     for inv in candidates:
+        inv_date = _to_datetime(inv.get("invoice_date"))
+        if inv_date is None:
+            continue
         for buyer in groups:
             if _buyer_match(inv.get("buyer"), buyer):
-                buyer_inv_amounts.setdefault(buyer, set()).add(round(inv.get("amount", 0) or 0, 2))
+                buyer_invoices.setdefault(buyer, []).append(
+                    (inv_date, round(inv.get("amount", 0) or 0, 2)))
 
     reserved = set()
     for buyer, rows in groups.items():
-        inv_amounts = buyer_inv_amounts.get(buyer)
-        if not inv_amounts:
+        invs = buyer_invoices.get(buyer)
+        if not invs:
             continue
 
         # 同日分组（同一天发放的行倾向于合并到一张发票）
@@ -252,6 +279,12 @@ def find_reserved_rows(template_rows, candidates, config):
 
         for d, drows in by_date.items():
             if len(drows) < 2:
+                continue
+            # 该发放日日期范围内的发票金额集合（一对一与多对一在同日组合下范围一致）
+            date_start = datetime(d.year, d.month, d.day)
+            date_end = date_start + timedelta(days=date_range_days)
+            inv_amounts = {amt for inv_date, amt in invs if date_start <= inv_date <= date_end}
+            if not inv_amounts:
                 continue
             upper = min(max_combo_size, len(drows))
             for size in range(2, upper + 1):
@@ -596,7 +629,8 @@ def generate_filled_xlsx(template_bytes, columns_map, confirmed_matched):
 
 # ----------------------------------------------------------- 6. 完整流程
 def run_match(template_bytes, columns_map, config, date_range_days, overwrite):
-    """完整匹配流程：解析 → 取候选 → 一对一 → 多对一 → 组装结果。
+    """完整匹配流程：解析 → 取候选（排除已占用发票+去重） → 预扫描保留
+    → 一对一 → 多对一 → 保留行回退一对一 → 一对多拆票 → 组装结果。
 
     参数:
         template_bytes: xlsx 文件字节
@@ -637,6 +671,33 @@ def run_match(template_bytes, columns_map, config, date_range_days, overwrite):
         d_to = (max(bdates) + timedelta(days=date_range_days)).strftime("%Y-%m-%d")
         all_candidates.extend(db.get_invoices_for_matching(buyer, d_from, d_to))
 
+    # 不覆盖模式下，已填发票号的行隐含占用了对应库内发票，从候选中排除，
+    # 防止其他行（尤其多对一组合）把同一张发票再回填一遍（发票重复使用）。
+    # 一对多拆票回填的发票号可能含换行分隔的多张，逐张拆开比对。
+    existing_nos = set()
+    if not overwrite:
+        for row in template_rows:
+            no = row.get("existing_invoice_no")
+            if not no:
+                continue
+            for piece in str(no).split("\n"):
+                piece = piece.strip()
+                if piece:
+                    existing_nos.add(piece)
+
+    # 多 buyer 模糊匹配可能重复取到同一张发票，按 id 去重
+    # （否则一对多组合可能选出两张同一发票，把同一发票号回填两遍）
+    seen_ids = set()
+    deduped = []
+    for inv in all_candidates:
+        if inv["id"] in seen_ids:
+            continue
+        if str(inv.get("invoice_no") or "") in existing_nos:
+            continue
+        seen_ids.add(inv["id"])
+        deduped.append(inv)
+    all_candidates = deduped
+
     # 第 0 步：预扫描多对一组合，标记应保留给多对一的行（避免被一对一抢占）
     reserved_row_idxs = find_reserved_rows(template_rows, all_candidates, cfg)
 
@@ -654,13 +715,12 @@ def run_match(template_bytes, columns_map, config, date_range_days, overwrite):
         if row["row_idx"] in matched_row_idxs:
             continue
         unmatched_rows.append(row)
-        buyer_candidates = [c for c in all_candidates if _buyer_match(c.get("buyer"), row.get("buyer"))]
-        if not buyer_candidates:
-            reason = "无候选"
-        else:
-            reason = "金额不匹配"
         amt = round(row["amount"], 2) if row.get("amount") is not None else None
-        unmatched.append({"row_idx": row["row_idx"], "amount": amt, "reason": reason})
+        unmatched.append({
+            "row_idx": row["row_idx"],
+            "amount": amt,
+            "reason": _unmatched_reason(row, all_candidates, date_range_days),
+        })
 
     # 第二轮：多对一（多行金额合计 = 一张发票）
     remaining_candidates = [c for c in all_candidates if c["id"] not in used_invoice_ids]
@@ -671,6 +731,20 @@ def run_match(template_bytes, columns_map, config, date_range_days, overwrite):
     # 从 unmatched 中移除已被多对一匹配的行
     unmatched = [u for u in unmatched if u["row_idx"] not in m2o_row_idxs]
     unmatched_rows = [r for r in unmatched_rows if r["row_idx"] not in m2o_row_idxs]
+
+    # 第二轮半：保留行回退一对一。
+    # 预扫描保留的前提是"多对一组合能成立"，但组合目标发票可能已被组合外的行
+    # 一对一抢走（先于保留行处理），组合因发票被占而失败。此时保留行被白白跳过
+    # 了第一轮，兜底回退一对一，保证保留决策"最差不劣于不保留"。
+    reserved_left = [r for r in unmatched_rows if r["row_idx"] in reserved_row_idxs]
+    if reserved_left:
+        remaining_candidates = [c for c in all_candidates if c["id"] not in used_invoice_ids]
+        fb = match_one_to_one(reserved_left, remaining_candidates, cfg)
+        matched.extend(fb)
+        fb_row_idxs = {m["row_idx"] for m in fb}
+        used_invoice_ids.update(m["invoice_id"] for m in fb)
+        unmatched = [u for u in unmatched if u["row_idx"] not in fb_row_idxs]
+        unmatched_rows = [r for r in unmatched_rows if r["row_idx"] not in fb_row_idxs]
 
     # 第三轮：一对多拆票（一行金额 = 多张发票合计）
     remaining_candidates = [c for c in all_candidates if c["id"] not in used_invoice_ids]

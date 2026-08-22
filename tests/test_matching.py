@@ -10,12 +10,16 @@ matching.py 单元测试。
   6. match_many_to_one 两行凑一张发票成功
   7. match_many_to_one 组合超 5 行不尝试
   8. generate_filled_xlsx 正确回填发票号
+  9. find_reserved_rows 组合目标发票日期超范围 → 不保留
+ 10. 保留行组合失败（目标发票被组合外行抢占）→ 回退一对一
+ 11. 不覆盖模式：模板已填发票号占用的库内发票不被重复匹配
 """
 import io
 import os
 import sys
 import unittest
 from datetime import datetime
+from unittest import mock
 
 from openpyxl import Workbook, load_workbook
 
@@ -357,6 +361,102 @@ class FindReservedRowsTest(unittest.TestCase):
         self.assertEqual(len(matched), 1)
         self.assertEqual(matched[0]["row_idx"], 5)
         self.assertEqual(matched[0]["invoice_no"], "INV_SMALL")
+
+    def test_combo_invoice_out_of_date_range_not_reserved(self):
+        """组合目标发票日期超出 [发放日, 发放日+N天] → 组合不成立 → 不保留。
+
+        修复前日期范围外的发票金额也参与组合判定，导致行被白白保留、
+        又被一对一跳过（一对一实际匹配不到范围外发票）。
+        """
+        rows = [
+            _row(2, datetime(2026, 7, 1), "商A", "买方A", 100.0),
+            _row(3, datetime(2026, 7, 1), "商A", "买方A", 200.0),
+        ]
+        # 300 发票日期 8/31，超出 7/1+30 天（7/31）
+        candidates = [_inv(1, "买方A", 300.0, "INV300", "2026-08-31")]
+        self.assertEqual(
+            find_reserved_rows(rows, candidates, MatchConfig(date_range_days=30)), set())
+        # 日期放回范围内且行2金额有对应发票 → 行2 被保留（行3 金额无对应发票，不保留）
+        candidates_ok = [
+            _inv(1, "买方A", 300.0, "INV300", "2026-07-15"),
+            _inv(2, "买方A", 100.0, "INV100", "2026-07-15"),
+        ]
+        self.assertEqual(
+            find_reserved_rows(rows, candidates_ok, MatchConfig(date_range_days=30)),
+            {2})
+
+
+class ReservedFallbackTest(unittest.TestCase):
+    """run_match 完整流程：保留行回退一对一（mock db 取候选）。"""
+
+    def _run(self, rows, candidates, overwrite=False):
+        data = _make_xlsx(
+            ["发放日期", "商社", "收款单位", "支出金额", "平台开票号"], rows)
+        with mock.patch.object(matching.db, "get_invoices_for_matching",
+                               return_value=list(candidates)):
+            return matching.run_match(data, None, None, 30, overwrite)
+
+    def test_fallback_when_combo_invoice_taken(self):
+        """复刻真实 bug：两行组合(7068.5+4589.25=11657.75)的目标发票被
+        组合外的行（金额恰为 11657.75）一对一抢走 → 组合失败 →
+        保留行回退一对一，各自匹配专属发票，不再漏匹配。"""
+        rows = [
+            [datetime(2026, 8, 4), "琴趣", "友谊对外", 11657.75, None],
+            [datetime(2026, 8, 5), "创大大", "友谊对外", 7068.5, None],
+            [datetime(2026, 8, 5), "笔海弄潮", "友谊对外", 4589.25, None],
+        ]
+        candidates = [
+            _inv(143, "广州市友谊对外服务有限公司", 11657.75, "INV_COMB", "2026年08月06日"),
+            _inv(163, "广州市友谊对外服务有限公司", 7068.5, "INV_163", "2026年08月17日"),
+            _inv(164, "广州市友谊对外服务有限公司", 4589.25, "INV_164", "2026年08月17日"),
+        ]
+        result = self._run(rows, candidates, overwrite=True)
+        by_row = {m["row_idx"]: m for m in result["matched"]}
+        self.assertEqual(by_row[2]["invoice_no"], "INV_COMB")
+        # 核心断言：保留行回退一对一成功
+        self.assertEqual(by_row[3]["invoice_no"], "INV_163")
+        self.assertEqual(by_row[3]["match_type"], "one_to_one")
+        self.assertEqual(by_row[4]["invoice_no"], "INV_164")
+        self.assertEqual(by_row[4]["match_type"], "one_to_one")
+        self.assertEqual(result["stats"]["unmatched"], 0)
+
+    def test_fallback_not_needed_when_combo_succeeds(self):
+        """组合目标发票未被抢占时，保留行走正常多对一，回退不干扰。"""
+        rows = [
+            [datetime(2026, 8, 5), "创大大", "友谊对外", 7068.5, None],
+            [datetime(2026, 8, 5), "笔海弄潮", "友谊对外", 4589.25, None],
+        ]
+        candidates = [
+            _inv(143, "广州市友谊对外服务有限公司", 11657.75, "INV_COMB", "2026年08月06日"),
+        ]
+        result = self._run(rows, candidates, overwrite=True)
+        by_row = {m["row_idx"]: m for m in result["matched"]}
+        self.assertEqual(by_row[2]["invoice_no"], "INV_COMB")
+        self.assertEqual(by_row[2]["match_type"], "many_to_one")
+        self.assertEqual(by_row[3]["invoice_no"], "INV_COMB")
+        self.assertEqual(result["stats"]["unmatched"], 0)
+
+    def test_existing_invoice_no_not_reused(self):
+        """不覆盖模式：模板已填发票号隐含占用对应库内发票，
+        其他行不得把同一张发票再匹配走（尤其多对一凑票）。"""
+        rows = [
+            [datetime(2026, 8, 4), "琴趣", "友谊对外", 11657.75, "INV_COMB"],
+            [datetime(2026, 8, 5), "创大大", "友谊对外", 7068.5, None],
+            [datetime(2026, 8, 5), "笔海弄潮", "友谊对外", 4589.25, None],
+        ]
+        candidates = [
+            _inv(143, "广州市友谊对外服务有限公司", 11657.75, "INV_COMB", "2026年08月06日"),
+            _inv(163, "广州市友谊对外服务有限公司", 7068.5, "INV_163", "2026年08月17日"),
+            _inv(164, "广州市友谊对外服务有限公司", 4589.25, "INV_164", "2026年08月17日"),
+        ]
+        result = self._run(rows, candidates, overwrite=False)
+        by_row = {m["row_idx"]: m for m in result["matched"]}
+        self.assertNotIn(2, by_row)  # 行2 已有发票号，跳过
+        # 行3/4 若不排除 INV_COMB 会被多对一凑到已占用的 143 上
+        self.assertEqual(by_row[3]["invoice_no"], "INV_163")
+        self.assertEqual(by_row[4]["invoice_no"], "INV_164")
+        used = [m["invoice_no"] for m in result["matched"]]
+        self.assertNotIn("INV_COMB", used)
 
 
 class MatchOneToManyTest(unittest.TestCase):
