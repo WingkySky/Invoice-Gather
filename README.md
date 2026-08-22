@@ -202,6 +202,35 @@ python hub.py report --xlsx data/发票汇总.xlsx --html data/发票汇总.html
 pip install -r requirements.txt
 ```
 
+## 环境变量（可选）
+
+项目启动前设置以下环境变量，用于 OCR 兜底配置：
+
+| 变量 | 说明 | 默认值 |
+|---|---|---|
+| `AGNES_API_KEY` | Agnes 多模态 API 密钥（**必填**，不设置则 Agnes OCR 不启用） | — |
+| `AGNES_API_URL` | Agnes API 端点 URL | `https://apihub.agnes-ai.com/v1/chat/completions` |
+| `AGNES_MODEL` | 调用的模型名称 | `agnes-2.5-flash` |
+| `AGNES_DPI` | PDF 渲染 DPI（影响图片精度和请求体大小） | `200` |
+| `AGNES_TIMEOUT` | API 请求超时（秒） | `60` |
+| `AGNES_MAX_RETRIES` | 失败重试次数 | `1` |
+| `INVOICE_HUB_OCR_LANG` | 本地 Tesseract OCR 语言包 | `chi_sim+eng` |
+| `INVOICE_HUB_OCR_DPI` | 本地 Tesseract OCR 渲染 DPI | `300` |
+
+示例（PowerShell）：
+```powershell
+$env:AGNES_API_KEY = "your-api-key-here"
+python hub.py fetch --since 2026-07-01
+```
+
+示例（bash / Git Bash）：
+```bash
+export AGNES_API_KEY="your-api-key-here"
+python hub.py fetch --since 2026-07-01
+```
+
+> 参考 `.env.example` 文件，复制为 `.env` 后填入实际值。
+
 ## 说明
 - 正文链接式发票千差万别：引擎用启发式抓「下载 PDF」链接；个别站点需登录态 / 验证码时抓不到，会在 `note` 字段标记，可手动补。
 - PDF 字段识别对标准增值税电子发票 / 数电票命中率高；版式特殊的识别为空时，去 `config/rules.json` 加对应 pattern 即可，无需改代码。

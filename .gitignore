@@ -23,12 +23,16 @@ config/tencent.json
 config/secrets.json
 config/*.local.json
 
+# 环境变量（可能含 API Key）
+.env
+
 # 日志文件
 *.log
 logs/
 
 # 临时文件与缓存
 __t/
+_temp_preview/
 *.tmp
 *.temp
 *.bak
