@@ -213,7 +213,8 @@ pip install -r requirements.txt
 | `AGNES_MODEL` | 调用的模型名称 | `agnes-2.5-flash` |
 | `AGNES_DPI` | PDF 渲染 DPI（影响图片精度和请求体大小） | `200` |
 | `AGNES_TIMEOUT` | API 请求超时（秒） | `60` |
-| `AGNES_MAX_RETRIES` | 失败重试次数 | `1` |
+| `AGNES_MAX_RETRIES` | 失败重试次数（含首次共 N+1 次调用） | `2` |
+| `AGNES_RPM_LIMIT` | 每分钟最大调用次数（免费额度通常为 30）；设为 `0` 关闭滑动窗口限流，仅靠 API 429 响应兜底 | `30` |
 | `INVOICE_HUB_OCR_LANG` | 本地 Tesseract OCR 语言包 | `chi_sim+eng` |
 | `INVOICE_HUB_OCR_DPI` | 本地 Tesseract OCR 渲染 DPI | `300` |
 

@@ -18,6 +18,7 @@ import io
 import json
 import os
 import logging
+import time
 from typing import Optional
 
 import requests
@@ -29,11 +30,50 @@ AGNES_API_URL = os.environ.get(
     "AGNES_API_URL",
     "https://apihub.agnes-ai.com/v1/chat/completions",
 )
-AGNES_MODEL = os.environ.get("AGNES_MODEL", "agnes-2.5-flash")  # TODO: 替换为实际模型名
+AGNES_MODEL = os.environ.get("AGNES_MODEL", "agnes-2.5-flash")
 AGNES_API_KEY = os.environ.get("AGNES_API_KEY", "")
-AGNES_DPI = int(os.environ.get("AGNES_DPI", "200"))          # PDF 渲染 DPI（200 对发票足够）
-AGNES_TIMEOUT_SEC = int(os.environ.get("AGNES_TIMEOUT", "60"))  # API 请求超时（秒）
-AGNES_MAX_RETRIES = int(os.environ.get("AGNES_MAX_RETRIES", "1"))
+AGNES_DPI = int(os.environ.get("AGNES_DPI", "200"))
+AGNES_TIMEOUT_SEC = int(os.environ.get("AGNES_TIMEOUT", "60"))
+AGNES_MAX_RETRIES = int(os.environ.get("AGNES_MAX_RETRIES", "2"))  # 失败重试次数（不含首次）
+AGNES_RPM_LIMIT = int(os.environ.get("AGNES_RPM_LIMIT", "30"))      # 每分钟最大调用次数
+
+# ============================================================ 滑动窗口 RPM 限流
+# 模块级调用时间戳记录，线程不安全但单进程批处理够用。
+# 生产多账号并发场景建议改 DB 或 Redis 计数器。
+_call_timestamps: list[float] = []
+_call_lock = None  # 延迟初始化，避免非多线程环境导入 threading 开销
+
+
+def _get_call_lock():
+    global _call_lock
+    if _call_lock is None:
+        import threading
+        _call_lock = threading.Lock()
+    return _call_lock
+
+
+def _wait_for_rpm_slot():
+    """在滑动窗口内等待，直到下一分钟窗口内的调用数低于限制。"""
+    with _get_call_lock():
+        now = time.time()
+        window_start = now - 60.0
+        # 清理窗口外的旧时间戳
+        while _call_timestamps and _call_timestamps[0] < window_start:
+            _call_timestamps.pop(0)
+        if len(_call_timestamps) >= AGNES_RPM_LIMIT:
+            # 最老的时间戳 + 60s 才是下一个可用槽位
+            oldest = _call_timestamps[0]
+            wait_sec = 60.0 - (now - oldest)
+            if wait_sec > 0:
+                log.warning(f"[AgnesOCR] 已达 RPM {AGNES_RPM_LIMIT} 限制，等待 {wait_sec:.1f}s")
+                time.sleep(wait_sec)
+                # 等待后再次清理
+                now = time.time()
+                window_start = now - 60.0
+                while _call_timestamps and _call_timestamps[0] < window_start:
+                    _call_timestamps.pop(0)
+        # 记录本次调用
+        _call_timestamps.append(time.time())
 
 # 发票字段 JSON schema 描述，用于 prompt 引导模型输出结构化结果
 _INV_PROMPT_TEMPLATE = """你是一名专业的发票识别助手。请仔细查看这张中国增值税电子发票图片，
@@ -134,6 +174,8 @@ def _call_agnes_api(messages: list[dict], b64_images: list[str]) -> str:
     last_error = None
     for attempt in range(1 + AGNES_MAX_RETRIES):
         try:
+            # 每次请求前检查 RPM 限制并等待
+            _wait_for_rpm_slot()
             resp = requests.post(
                 AGNES_API_URL,
                 json=payload,
@@ -143,10 +185,24 @@ def _call_agnes_api(messages: list[dict], b64_images: list[str]) -> str:
             resp.raise_for_status()
             data = resp.json()
             return data["choices"][0]["message"]["content"]
+        except requests.HTTPError as e:
+            # 429 Too Many Requests → 指数退避后重试（不消耗 RPM 槽位）
+            if e.response is not None and e.response.status_code == 429:
+                wait = min(2 ** (attempt + 1), 60)  # 2s/4s/8s... 封顶 60s
+                log.warning(f"[AgnesOCR] 429 限流，等待 {wait}s 后第 {attempt + 2} 次重试")
+                time.sleep(wait)
+                continue
+            last_error = e
+            if attempt < AGNES_MAX_RETRIES:
+                log.warning(f"[AgnesOCR] HTTP 错误 {e.response.status_code if e.response else '?'}, 重试中...")
+            else:
+                log.warning(f"[AgnesOCR] 调用 Agnes API 失败（已重试 {AGNES_MAX_RETRIES} 次）: {e}")
         except (requests.RequestException, KeyError, IndexError) as e:
             last_error = e
             if attempt < AGNES_MAX_RETRIES:
-                log.warning(f"[AgnesOCR] 第 {attempt + 1} 次调用失败: {e}，重试中...")
+                wait = min(2 ** (attempt + 1), 30)
+                log.warning(f"[AgnesOCR] 第 {attempt + 1} 次调用失败 ({e})，{wait}s 后退避重试...")
+                time.sleep(wait)
             else:
                 log.warning(f"[AgnesOCR] 调用 Agnes API 失败（已重试 {AGNES_MAX_RETRIES} 次）: {e}")
     raise RuntimeError(f"[AgnesOCR] 所有重试均失败: {last_error}")
