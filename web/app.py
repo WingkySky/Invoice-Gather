@@ -1036,13 +1036,13 @@ def _build_export_zip(ids, report, group_by=None):
             if report:
                 report(i, total, f"打包中 {i}/{total}")
     # 清单（csv / md / xlsx）
-    headers = ["序号", "邮箱", "所属公司", "买方主体", "发票号码", "金额", "开票日期", "销售方", "城市", "来源", "PDF文件"]
+    headers = ["序号", "邮箱", "所属公司", "买方主体", "发票号码", "金额", "开票日期", "销售方", "城市", "备注", "来源", "PDF文件"]
     def row_vals(i, r):
         return [i, r.get("account_name") or r.get("account_email") or "",
                 r.get("company_name") or "", r.get("buyer", ""), r.get("invoice_no", ""),
                 r.get("amount", "") or "", r.get("invoice_date", ""),
                 r.get("seller", ""), r.get("city", ""),
-                r.get("source_type", ""), ""]
+                r.get("remark", "") or "", r.get("source_type", ""), ""]
     # csv (utf-8-sig 兼容 Excel)
     csv_buf = io.StringIO()
     w = csv.writer(csv_buf)

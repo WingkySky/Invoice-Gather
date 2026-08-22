@@ -13,6 +13,7 @@
 .searchbar .sb-tilde{color:var(--muted)}
 .searchbar .sb-date{width:150px}
 @media(max-width:640px){.searchbar .sb-date{width:46%}.searchbar .sb-input{min-width:160px}}
+.remark-cell{max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;color:var(--muted)}
 </style>
 </head>
 <body>
@@ -114,6 +115,7 @@
           <th data-k="invoice_date">开票日期</th>
           <th data-k="seller">销售方</th>
           <th data-k="city">城市</th>
+          <th data-k="remark">备注</th>
           <th class="no-sort">PDF</th>
           <th class="no-sort">操作</th>
         </tr></thead>
@@ -236,7 +238,7 @@ function renderSkeleton(){
   let h = '';
   for(let i=0;i<Math.min(currentPageSize, 12);i++){
     h += '<tr class="skeleton-row"><td class="checkbox-cell"></td>' +
-         Array(12).fill('<td><div class="skeleton-bar"></div></td>').join('') + '</tr>';
+         Array(13).fill('<td><div class="skeleton-bar"></div></td>').join('') + '</tr>';
   }
   tb.innerHTML = h;
   document.getElementById('empty').style.display = 'none';
@@ -286,7 +288,7 @@ function load(){
     onError: function(){
       if(seq !== _loadSeq) return;
       const tb = document.getElementById('tbody');
-      tb.innerHTML = '<tr><td colspan="13" class="empty" style="color:var(--bad)">加载失败，点击 <a href="javascript:load()">重试</a></td></tr>';
+      tb.innerHTML = '<tr><td colspan="14" class="empty" style="color:var(--bad)">加载失败，点击 <a href="javascript:load()">重试</a></td></tr>';
     }
   });
 }
@@ -321,6 +323,7 @@ function renderRows(rows, total, seq, filters, skipStats){
       <td>${r.invoice_date||'—'}</td>
       <td>${r.seller||'—'}</td>
       <td>${r.city?`<span class="tag">${r.city}</span>`:'—'}</td>
+      <td class="remark-cell" title="${escapeHtml(r.remark||'')}">${r.remark?escapeHtml(r.remark):'—'}</td>
       <td>${pdfCell(r)}</td>
       <td><button class="mini danger ghost" onclick="deleteOne(${r.id})" title="删除">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-2 14a2 2 0 0 1-2 2H9a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6M14 11v6"/></svg>
