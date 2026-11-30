@@ -810,20 +810,42 @@ class Handler(BaseHTTPRequestHandler):
         # 模板匹配：生成回填 xlsx（后台任务，复用 /api/jobs/<id>/download 下载）
         if path == "/api/match/export":
             fid = payload.get("file_id")
-            confirmed = payload.get("confirmed_matched", [])  # [{"row_idx": int, "invoice_no": str}, ...]
+            confirmed = payload.get("confirmed_matched", [])  # [{"row_idx","invoice_no","invoice_ids","amount","match_type"}, ...]
             with _MATCH_LOCK:
                 f = MATCH_FILES.get(fid)
             if not f:
                 _json(self, {"ok": False, "msg": "文件不存在"})
                 return
-            def _export_match_job(report, fid, confirmed):
+            # 一票一行明细 + 金额自检。旧前端不带 invoice_ids 时 detail_rows 为空，
+            # 保持原来的纯回填行为。
+            ids, row_idx_by_id = matching.normalize_confirmed(confirmed)
+            detail_rows = []
+            if ids:
+                inv_rows = db.get_invoices_by_ids(ids)
+                if not inv_rows:
+                    _json(self, {"ok": False, "msg": "勾选的发票在库中已不存在，请重新匹配"})
+                    return
+                # 只回填不打包：明细表填库内相对路径，列头标注「未打包」，
+                # 不伪装成 zip 内路径，避免财务误以为这份 xlsx 自带 PDF。
+                local_paths = {int(r["id"]): (r.get("pdf_path") or "").replace("\\", "/")
+                               or "（库内无PDF路径）"
+                               for r in inv_rows if r.get("id") is not None}
+                detail_rows = matching.build_detail_rows(confirmed, row_idx_by_id, inv_rows,
+                                                          arcname_by_id=local_paths)
+                errs = matching.validate_detail_rows(confirmed, detail_rows)
+                if errs:
+                    _json(self, {"ok": False, "msg": "；".join(errs[:5])})
+                    return
+            def _export_match_job(report, fid, confirmed, detail_rows):
                 with _MATCH_LOCK:
                     f = MATCH_FILES.get(fid)
                 if not f:
                     return
                 template_bytes = f["template_bytes"]
                 columns_map = f["columns_map"]
-                xlsx_bytes = matching.generate_filled_xlsx(template_bytes, columns_map, confirmed)
+                xlsx_bytes = matching.generate_filled_xlsx(
+                    template_bytes, columns_map, confirmed, detail_rows=detail_rows,
+                    pdf_header="PDF文件（库内路径·未打包）")
                 os.makedirs(EXPORT_DIR, exist_ok=True)
                 fd, tmp = tempfile.mkstemp(prefix="match_", suffix=".xlsx", dir=EXPORT_DIR)
                 os.close(fd)
@@ -837,14 +859,14 @@ class Handler(BaseHTTPRequestHandler):
                     orig = orig[:-4]
                 report.result(tmp, orig + "_已回填.xlsx")
                 report(msg="已生成回填文件")
-            jid = start_job("match_export", _export_match_job, fid, confirmed)
+            jid = start_job("match_export", _export_match_job, fid, confirmed, detail_rows)
             _json(self, {"ok": True, "job_id": jid})
             return
 
         # 模板匹配：打包匹配到的发票 PDF（后台任务，复用 _build_export_zip）
         if path == "/api/match/export_pdfs":
             fid = payload.get("file_id")
-            confirmed = payload.get("confirmed_matched", [])  # [{"row_idx","invoice_no","invoice_id"}, ...]
+            confirmed = payload.get("confirmed_matched", [])  # [{"row_idx","invoice_no","invoice_ids","amount","match_type"}, ...]
             group_by = payload.get("group_by") or None
             invoice_date_from = payload.get("invoice_date_from") or ""
             invoice_date_to = payload.get("invoice_date_to") or ""
@@ -853,24 +875,23 @@ class Handler(BaseHTTPRequestHandler):
             if not f:
                 _json(self, {"ok": False, "msg": "文件不存在"})
                 return
-            # 收集去重的 invoice_id
-            ids = []
-            seen = set()
-            for item in confirmed:
-                iid = item.get("invoice_id")
-                if iid is not None and iid not in seen:
-                    seen.add(iid)
-                    ids.append(iid)
+            # 统一展开 invoice_ids（一对多是多元素数组），兼容旧版单值 invoice_id
+            ids, row_idx_by_id = matching.normalize_confirmed(confirmed)
             if not ids:
                 _json(self, {"ok": False, "msg": "无可打包的发票"})
                 return
-            # 按开票日期范围过滤（留空=不过滤），用于排除已导过的批次
-            if invoice_date_from or invoice_date_to:
-                rows = db.get_invoices_by_ids(ids)
+            inv_rows = db.get_invoices_by_ids(ids)
+            if not inv_rows:
+                _json(self, {"ok": False, "msg": "勾选的发票在库中已不存在，请重新匹配"})
+                return
+            # 按开票日期范围过滤（留空=不过滤），用于排除已导过的批次。
+            # ids / row_idx_by_id / inv_rows 三者必须一起裁剪，否则明细与 PDF 会错位。
+            date_filtered = bool(invoice_date_from or invoice_date_to)
+            if date_filtered:
                 dt_from = matching._to_datetime(invoice_date_from) if invoice_date_from else None
                 dt_to = matching._to_datetime(invoice_date_to) if invoice_date_to else None
-                filtered_ids = []
-                for r in rows:
+                kept = []
+                for r in inv_rows:
                     inv_dt = matching._to_datetime(r.get("invoice_date"))
                     if inv_dt is None:
                         continue  # 无法解析日期的跳过
@@ -878,33 +899,55 @@ class Handler(BaseHTTPRequestHandler):
                         continue
                     if dt_to and inv_dt > dt_to:
                         continue
-                    filtered_ids.append(r["id"])
-                if not filtered_ids:
+                    kept.append(r)
+                inv_rows = kept
+                ids = [int(r["id"]) for r in inv_rows]
+                kept_ids = set(ids)
+                row_idx_by_id = {k: v for k, v in row_idx_by_id.items() if k in kept_ids}
+                if not ids:
                     _json(self, {"ok": False, "msg": "指定日期范围内无可打包的发票"})
                     return
-                ids = filtered_ids
-            def _export_pdfs_job(report, fid, ids, group_by):
+            # 这里先算一份仅用于金额自检的明细；真正写入 xlsx 的那份在打包之后重建，
+            # 因为只有打包完才知道每张 PDF 在 zip 内的实际路径。
+            check_rows = matching.build_detail_rows(confirmed, row_idx_by_id, inv_rows)
+            # 日期过滤会按设计排除部分发票，此时金额合计必然对不上，跳过自检。
+            if not date_filtered:
+                errs = matching.validate_detail_rows(confirmed, check_rows)
+                if errs:
+                    _json(self, {"ok": False, "msg": "；".join(errs[:5])})
+                    return
+            def _export_pdfs_job(report, fid, ids, group_by, row_idx_by_id, confirmed,
+                                inv_rows, date_filtered):
                 with _MATCH_LOCK:
                     f = MATCH_FILES.get(fid)
                 if not f:
                     raise ValueError("文件不存在")
-                # 1. 生成回填 xlsx 字节
-                xlsx_bytes = matching.generate_filled_xlsx(f["template_bytes"], f["columns_map"], confirmed)
+                # 1. 先打包：只有打完才知道每张 PDF 在 zip 内的实际路径
+                arcname_by_id = {}
+                path = _build_export_zip(ids, report, group_by=group_by,
+                                          row_idx_by_id=row_idx_by_id,
+                                          arcname_by_id_out=arcname_by_id)
+                if not path:
+                    raise ValueError("没有可导出的发票")
+                # 2. 用 zip 内路径重建明细，「PDF文件」列与包内文件一一对应
+                detail_rows = matching.build_detail_rows(confirmed, row_idx_by_id, inv_rows,
+                                                          arcname_by_id=arcname_by_id)
+                # 3. 生成回填 xlsx 字节（主表 + 发票明细 sheet）
+                xlsx_bytes = matching.generate_filled_xlsx(f["template_bytes"], f["columns_map"],
+                                                            confirmed, detail_rows=detail_rows)
                 orig = f.get("original_name", "") or "模板"
                 if orig.lower().endswith(".xlsx"):
                     orig = orig[:-5]
                 elif orig.lower().endswith(".xls"):
                     orig = orig[:-4]
-                # 2. 调 _build_export_zip 产出含 PDF+清单的 zip（复用台账逻辑）
-                path = _build_export_zip(ids, report, group_by=group_by)
-                if not path:
-                    raise ValueError("没有可导出的发票")
-                # 3. 把回填 xlsx 追加进 zip 根目录，一次下载
+                # 4. 把回填 xlsx 追加进 zip 根目录，一次下载
                 with zipfile.ZipFile(path, "a", zipfile.ZIP_DEFLATED) as zf:
                     zf.writestr(orig + "_已回填.xlsx", xlsx_bytes)
                 report.result(path, orig + "_打包.zip")
-                report(msg="已生成打包文件（回填文件+发票PDF+清单）")
-            jid = start_job("match_export_pdfs", _export_pdfs_job, fid, ids, group_by)
+                tip = "；已按日期过滤，明细表仅含本次打包发票，跳过金额自检" if date_filtered else ""
+                report(msg="已生成打包文件（回填文件+发票PDF+清单）" + tip)
+            jid = start_job("match_export_pdfs", _export_pdfs_job, fid, ids, group_by,
+                            row_idx_by_id, confirmed, inv_rows, date_filtered)
             _json(self, {"ok": True, "job_id": jid})
             return
 
@@ -971,10 +1014,17 @@ class Handler(BaseHTTPRequestHandler):
             pass
 
 
-def _build_export_zip(ids, report, group_by=None):
+def _build_export_zip(ids, report, group_by=None, row_idx_by_id=None, arcname_by_id_out=None):
     """构建导出 zip（PDF 打包 + csv/md/xlsx 清单）写入临时文件，返回文件路径；
     无可选导出时返回 None。report(done,total,msg) 用于回报进度，
     避免在请求线程里同步阻塞大批量导出。
+
+    arcname_by_id_out 可选：外部传入的 dict，函数会把「发票 id → zip 内实际路径」写入其中，
+    供回填表的「发票明细」sheet 使用。老的调用点不传，行为完全不变。
+
+    row_idx_by_id（发票 id → 清单行号，来自 matching.normalize_confirmed）：
+    用于给 PDF 文件名加清单行号前缀、给清单补「清单行号」列，
+    让 zip 内的文件能关联回回填 xlsx 的主表行。台账页直接导出时可传 None。
 
     group_by 控制 zip 内 PDF 的目录组织方式：
       - None / 'none'      : 全部平铺到 pdfs/ 下（默认，向后兼容）
@@ -994,6 +1044,8 @@ def _build_export_zip(ids, report, group_by=None):
     total = len(rows)
     zf = zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED)
     used = {}
+    row_idx_by_id = row_idx_by_id or {}
+    arcname_by_id = arcname_by_id_out if arcname_by_id_out is not None else {}
 
     def _safe_seg(s):
         """清洗目录/文件名片段：去掉非法字符并截断。"""
@@ -1010,17 +1062,21 @@ def _build_export_zip(ids, report, group_by=None):
         if group_by == "seller":
             return _safe_seg(seller)
         if group_by == "seller_buyer":
-            return os.path.join(_safe_seg(seller), _safe_seg(buyer))
+            return "/".join([_safe_seg(seller), _safe_seg(buyer)])
         if group_by == "buyer_seller":
-            return os.path.join(_safe_seg(buyer), _safe_seg(seller))
+            return "/".join([_safe_seg(buyer), _safe_seg(seller)])
         if group_by == "company":
             return _safe_seg(r.get("company_name") or "(未归类)")
         return ""
 
     for i, r in enumerate(rows, 1):
+        iid = r.get("id")
         pdf_abs = os.path.join(db.HERE, r.get("pdf_path") or "")
         if os.path.isfile(pdf_abs):
-            base = f"{i:02d}_{r.get('invoice_no') or 'no'}_{r.get('buyer') or 'x'}"
+            # 清单行号前缀让同键多行、一对多拆票的文件都能一眼对回主表，
+            # 全局序号保证文件名唯一，不会被同名覆盖。
+            row_label = f"r{row_idx_by_id[iid]}_" if iid in row_idx_by_id else ""
+            base = f"{row_label}{i:02d}_{r.get('invoice_no') or 'no'}_{r.get('buyer') or 'x'}"
             base = re.sub(r'[\\/:*?"<>|]+', "_", base)[:80]
             fname = base + ".pdf"
             if fname in used:
@@ -1029,20 +1085,29 @@ def _build_export_zip(ids, report, group_by=None):
             else:
                 used[fname] = 1
             sub = _group_dir(r)
-            arcname = os.path.join("pdfs", sub, fname) if sub else os.path.join("pdfs", fname)
+            # zip 内路径统一用正斜杠：zipfile 规范要求 '/'，
+            # 明细表和清单都直接引用这个值，Windows 下不能用 os.path.join 生成反斜杠。
+            arcname = "/".join(["pdfs", sub, fname]) if sub else "pdfs/" + fname
             zf.write(pdf_abs, arcname)
+            arcname_by_id[iid] = arcname
         # 每 50 张回报一次进度，避免大量 PDF 时前端无反馈
         if i % 50 == 0 or i == total:
             if report:
                 report(i, total, f"打包中 {i}/{total}")
     # 清单（csv / md / xlsx）
-    headers = ["序号", "邮箱", "所属公司", "买方主体", "发票号码", "金额", "开票日期", "销售方", "城市", "备注", "来源", "PDF文件"]
+    # 台账页直接导出时 row_idx_by_id 为空，不插入无意义的空列，保持原有 12 列清单。
+    with_row_idx = bool(row_idx_by_id)
+    headers = ["序号"] + (["清单行号"] if with_row_idx else []) + [
+        "邮箱", "所属公司", "买方主体", "发票号码", "金额",
+        "开票日期", "销售方", "城市", "备注", "来源", "PDF文件"]
     def row_vals(i, r):
-        return [i, r.get("account_name") or r.get("account_email") or "",
+        return [i] + ([row_idx_by_id.get(r.get("id"), "")] if with_row_idx else []) + [
+                r.get("account_name") or r.get("account_email") or "",
                 r.get("company_name") or "", r.get("buyer", ""), r.get("invoice_no", ""),
                 r.get("amount", "") or "", r.get("invoice_date", ""),
                 r.get("seller", ""), r.get("city", ""),
-                r.get("remark", "") or "", r.get("source_type", ""), ""]
+                r.get("remark", "") or "", r.get("source_type", ""),
+                arcname_by_id.get(r.get("id"), "（PDF文件缺失）")]
     # csv (utf-8-sig 兼容 Excel)
     csv_buf = io.StringIO()
     w = csv.writer(csv_buf)

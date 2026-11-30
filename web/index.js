@@ -291,13 +291,31 @@ function startPoll(){
 function gotoFetchTab(){ document.querySelector('.tab-btn[data-tab="fetch"]').click(); }
 
 /* ======================================================== 模板匹配 Tab */
-// 状态：file_id（后端返回）、template_info（上传后概要）、result（匹配结果）、matchedSelected（勾选的回填项 row_idx -> {invoice_no, invoice_id}）
+// 状态：file_id（后端返回）、template_info（上传后概要）、result（匹配结果）、matchedSelected（勾选的回填项 row_idx -> {invoice_no, invoice_ids, amount, match_type}）
 const matchState = {
   fileId: null,
   templateInfo: null,
   result: null,
   matchedSelected: new Map(),
 };
+
+// 统一取一条匹配结果关联的发票 ID 数组：一对一/多对一为单元素，一对多为多元素。
+// 匹配层对 one_to_many 只返回 invoice_ids（数组），这里抹平单复数差异，
+// 避免下游 JSON.stringify 把 undefined 字段丢掉、导致整行 PDF 不进打包。
+function matchIdsOf(m){
+  if(!m) return [];
+  if(Array.isArray(m.invoice_ids)) return m.invoice_ids.filter(x => x !== null && x !== undefined);
+  return (m.invoice_id !== null && m.invoice_id !== undefined) ? [m.invoice_id] : [];
+}
+
+function matchSelectionOf(m){
+  return {
+    invoice_no: m.invoice_no,
+    invoice_ids: matchIdsOf(m),
+    amount: m.amount,
+    match_type: m.match_type
+  };
+}
 
 function matchSetMsg(id, text, isError){
   const el = document.getElementById(id); if(!el) return;
@@ -517,7 +535,7 @@ function matchRenderResult(r){
   // 默认勾选所有 matched
   matchState.matchedSelected = new Map();
   for(const m of matched){
-    matchState.matchedSelected.set(m.row_idx, { invoice_no: m.invoice_no, invoice_id: m.invoice_id });
+    matchState.matchedSelected.set(m.row_idx, matchSelectionOf(m));
   }
 
   const matchedByRow = new Map();
@@ -596,7 +614,7 @@ function matchRenderResult(r){
       <td>${escapeHtml(row.buyer||'')}</td>
       <td class="num">${fmtMoney(row.amount)}</td>
       <td>${status}</td>
-      <td>${escapeHtml(invoiceNo)}</td>
+      <td>${escapeHtml(invoiceNo).replace(/\n/g,'<br>')}</td>
       <td>${escapeHtml(matchType)}</td>
     </tr>`;
   }).join('');
@@ -631,7 +649,7 @@ function matchRenderResult(r){
 function matchToggleRow(box, rowIdx){
   if(box.checked){
     const m = matchState.result.matched.find(x=>x.row_idx===rowIdx);
-    if(m) matchState.matchedSelected.set(rowIdx, { invoice_no: m.invoice_no, invoice_id: m.invoice_id });
+    if(m) matchState.matchedSelected.set(rowIdx, matchSelectionOf(m));
   } else {
     matchState.matchedSelected.delete(rowIdx);
   }
@@ -676,7 +694,17 @@ async function matchDownloadExport(){
   if(!matchState.fileId){ alert('请先完成匹配'); return; }
   const confirmed = [];
   for(const [row_idx, info] of matchState.matchedSelected.entries()){
-    confirmed.push({ row_idx, invoice_no: info.invoice_no, invoice_id: info.invoice_id });
+    const ids = Array.isArray(info.invoice_ids)
+      ? info.invoice_ids
+      : matchIdsOf(info);
+    confirmed.push({
+      row_idx,
+      invoice_no: info.invoice_no,
+      invoice_ids: ids,
+      invoice_id: ids.length ? ids[0] : null,
+      amount: info.amount,
+      match_type: info.match_type
+    });
   }
   if(!confirmed.length){ alert('请至少勾选一条匹配项用于回填'); return; }
 
@@ -708,7 +736,7 @@ async function matchDownloadExport(){
         method:'POST', headers:{'Content-Type':'application/json'},
         body: JSON.stringify({ file_id: matchState.fileId, confirmed_matched: confirmed })
       });
-      if(!r.ok || !r.job_id){ matchSetMsg('matchExportMsg', '启动失败', true); return; }
+      if(!r.ok || !r.job_id){ matchSetMsg('matchExportMsg', '启动失败：'+(r.msg||''), true); return; }
       await pollJob(r.job_id,
         j => matchSetMsg('matchExportMsg', j.error ? ('失败：'+j.error) : (j.msg||'生成回填文件中…')),
         async j => {

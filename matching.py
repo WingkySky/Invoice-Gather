@@ -8,6 +8,7 @@
 依赖 db.get_invoices_for_matching(buyer, date_from, date_to) 取候选发票。
 """
 import io
+import os
 import time
 from datetime import datetime, date, timedelta
 from itertools import combinations
@@ -541,7 +542,10 @@ def match_one_to_many(unmatched_rows, remaining_candidates, config, used_invoice
 
         for inv in found:
             used_invoice_ids.add(inv["id"])
-        invoice_nos = "\n".join(inv["invoice_no"] for inv in found)
+        # 按发票号升序固定顺序：保证 invoice_no 与 invoice_ids 一一对应，且同一批
+        # 候选的组合结果可复现（否则组合遍历顺序变化会让回填内容抖动）。
+        found = sorted(found, key=lambda x: str(x.get("invoice_no") or ""))
+        invoice_nos = "\n".join(str(inv.get("invoice_no") or "") for inv in found)
         matched.append({
             "row_idx": row["row_idx"],
             "amount": target,
@@ -597,30 +601,201 @@ def build_result(template_rows, matched, unmatched, template_info, overwrite=Fal
 
 
 # ----------------------------------------------------------- 5. 生成回填 xlsx
-def generate_filled_xlsx(template_bytes, columns_map, confirmed_matched):
-    """在原模板的回填列填入发票号，返回新 xlsx 字节。
+DETAIL_HEADERS = ["清单行号", "发票号码", "发票金额", "开票日期", "销售方",
+                  "买方主体", "所属公司", "邮箱", "匹配类型", "PDF文件"]
+
+
+def _item_invoice_ids(item):
+    """从一条 confirmed 记录里取发票 ID 列表，兼容新版 invoice_ids 与旧版 invoice_id。"""
+    raw = item.get("invoice_ids")
+    if raw is None:
+        one = item.get("invoice_id")
+        raw = [one] if one is not None else []
+    if not isinstance(raw, (list, tuple)):
+        raw = [raw]
+    out = []
+    for v in raw:
+        try:
+            out.append(int(v))
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def normalize_confirmed(confirmed_matched):
+    """把前端勾选列表归一化为 (ids, row_idx_by_id)。
+
+    ids 保序去重；row_idx_by_id 记录每张发票归属的清单行号（取首次出现）。
+    纯函数，不依赖 DB，便于离线单测。
+    """
+    ids = []
+    seen = set()
+    row_idx_by_id = {}
+    for item in confirmed_matched or []:
+        try:
+            row_idx = int(item.get("row_idx"))
+        except (TypeError, ValueError):
+            continue
+        for iid in _item_invoice_ids(item):
+            if iid in seen:
+                continue
+            seen.add(iid)
+            ids.append(iid)
+            row_idx_by_id[iid] = row_idx
+    return ids, row_idx_by_id
+
+
+def build_detail_rows(confirmed_matched, row_idx_by_id, invoice_rows, arcname_by_id=None):
+    """把 DB 发票行组装成「发票明细」的一票一行数据。
+
+    arcname_by_id 可选：zip 内实际 PDF 路径，用于让明细与打包文件一一对应。
+    传了 map 但某张发票不在其中，说明磁盘上找不到 PDF，标注「PDF文件缺失」，
+    避免清单里出现一个永远找不到的文件名。不传 map 时退回磁盘 pdf_path 的
+    文件名（旧行为，兼容「只回填不打包」与单测）。按清单行号、发票号升序输出。
+    """
+    has_pdf_map = arcname_by_id is not None
+    arcname_by_id = arcname_by_id or {}
+    by_id = {int(r["id"]): r for r in invoice_rows if r.get("id") is not None}
+    meta_by_id = {}
+    for item in confirmed_matched or []:
+        try:
+            row_idx = int(item.get("row_idx"))
+        except (TypeError, ValueError):
+            continue
+        for iid in _item_invoice_ids(item):
+            meta_by_id.setdefault(iid, (row_idx, item.get("match_type") or ""))
+
+    rows = []
+    for iid, r in by_id.items():
+        row_idx, match_type = meta_by_id.get(iid, (row_idx_by_id.get(iid, ""), ""))
+        disk_name = os.path.basename((r.get("pdf_path") or "").replace("\\", "/"))
+        if iid in arcname_by_id:
+            pdf = arcname_by_id[iid] or disk_name
+        elif has_pdf_map:
+            pdf = "（PDF文件缺失）"
+        else:
+            pdf = disk_name
+        rows.append({
+            "清单行号": row_idx,
+            "发票号码": r.get("invoice_no") or "",
+            "发票金额": r.get("amount") or 0,
+            "开票日期": r.get("invoice_date") or "",
+            "销售方": r.get("seller") or "",
+            "买方主体": r.get("buyer") or "",
+            "所属公司": r.get("company_name") or "",
+            "邮箱": r.get("account_email") or r.get("account_name") or "",
+            "匹配类型": match_type,
+            "PDF文件": pdf,
+        })
+    rows.sort(key=lambda d: (d["清单行号"] if isinstance(d["清单行号"], int) else 10**9,
+                            str(d["发票号码"])))
+    return rows
+
+
+def validate_detail_rows(confirmed_matched, detail_rows, tol=0.01):
+    """金额自检：明细里每张发票的金额合计应与主表该行的支出金额一致。
+
+    many_to_one 跳过（一张发票对应多个清单行，按行比较必然不等，属正常业务）；
+    amount 缺失也跳过。返回错误描述列表，空列表表示通过。
+    """
+    sums = {}
+    for d in detail_rows or []:
+        ridx = d.get("清单行号")
+        if not isinstance(ridx, int):
+            continue
+        try:
+            amt = float(d.get("发票金额") or 0)
+        except (TypeError, ValueError):
+            amt = 0.0
+        sums[ridx] = sums.get(ridx, 0.0) + amt
+
+    errors = []
+    for item in confirmed_matched or []:
+        if (item.get("match_type") or "") == "many_to_one":
+            continue
+        if item.get("amount") in (None, ""):
+            continue
+        try:
+            expected = round(float(item["amount"]), 2)
+            ridx = int(item["row_idx"])
+        except (TypeError, ValueError, KeyError):
+            continue
+        got = round(sums.get(ridx, 0.0), 2)
+        if abs(got - expected) > tol:
+            errors.append(f"清单行 {ridx} 金额不一致：明细合计 {got:.2f}，主表 {expected:.2f}")
+    return errors
+
+
+def _normalize_invoice_nos(value):
+    """多张发票号统一为去重、升序、换行分隔的字符串；单张原样返回。"""
+    if value is None:
+        return ""
+    s = str(value)
+    for sep in ("\r", ",", ";", "；", "、"):
+        s = s.replace(sep, "\n")
+    parts = [p.strip() for p in s.split("\n") if p.strip()]
+    if not parts:
+        return ""
+    return "\n".join(sorted(set(parts)))
+
+
+def _append_detail_sheet(wb, detail_rows, pdf_header=None):
+    """在模板副本里追加「发票明细」sheet；同名时自动加序号，不覆盖原有表。"""
+    name = "发票明细"
+    if name in wb.sheetnames:
+        n = 2
+        while f"{name}_{n}" in wb.sheetnames:
+            n += 1
+        name = f"{name}_{n}"
+    ws = wb.create_sheet(name)
+    # pdf_header 仅用于「只回填不打包」场景：列头标注路径语义，避免被误认为可点击链接。
+    ws.append([pdf_header if (pdf_header and h == "PDF文件") else h for h in DETAIL_HEADERS])
+    for d in detail_rows:
+        ws.append([d.get(h, "") for h in DETAIL_HEADERS])
+    ws.freeze_panes = "A2"
+    last_col = chr(ord("A") + len(DETAIL_HEADERS) - 1)
+    ws.auto_filter.ref = f"A1:{last_col}{len(detail_rows) + 1}"
+    for i, h in enumerate(DETAIL_HEADERS, 1):
+        letter = chr(ord("A") + i - 1)
+        ws.column_dimensions[letter].width = 34 if h == "PDF文件" else (
+            24 if h in ("发票号码", "买方主体", "销售方") else 14)
+        if h == "发票金额":
+            for row in ws.iter_rows(min_row=2, min_col=i, max_col=i):
+                row[0].number_format = "#,##0.00"
+    return ws
+
+
+def generate_filled_xlsx(template_bytes, columns_map, confirmed_matched, detail_rows=None,
+                         pdf_header=None):
+    """在原模板的回填列填入发票号，可选追加「发票明细」sheet，返回新 xlsx 字节。
 
     - columns_map["invoice_no"]: 回填列的 0-based 索引
-    - confirmed_matched: [{"row_idx": int, "invoice_no": str}, ...]
+    - confirmed_matched: [{"row_idx", "invoice_no", "invoice_ids", ...}, ...]
       row_idx 对应原 xlsx 行号（1-based，含表头）
-    - 用 load_workbook 保留原格式
+    - detail_rows: build_detail_rows() 产出的一票一行明细；None 表示不追加明细表
+    - pdf_header: 覆盖明细表「PDF文件」列头（只回填不打包时标注「库内路径·未打包」）
+    - 用 load_workbook 保留原格式；主表行数与结构不变
     """
     wb = load_workbook(io.BytesIO(template_bytes))
     ws = wb.active
     inv_col = columns_map.get("invoice_no") if columns_map else None
-    if inv_col is None:
-        buf = io.BytesIO()
-        wb.save(buf)
-        wb.close()
-        return buf.getvalue()
-
-    col_1based = inv_col + 1  # 0-based → openpyxl 1-based
-    for item in confirmed_matched:
-        cell = ws.cell(row=int(item["row_idx"]), column=col_1based)
-        cell.value = item["invoice_no"]
-        # 一对多拆票回填的多张发票号含换行符，开启自动换行以正确显示
-        if isinstance(item["invoice_no"], str) and "\n" in item["invoice_no"]:
-            cell.alignment = Alignment(wrapText=True)
+    if inv_col is not None:
+        col_1based = inv_col + 1  # 0-based → openpyxl 1-based
+        for item in confirmed_matched:
+            try:
+                row_idx = int(item["row_idx"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            cell = ws.cell(row=row_idx, column=col_1based)
+            nos = _normalize_invoice_nos(item.get("invoice_no"))
+            cell.value = nos
+            n = len(nos.splitlines()) if nos else 1
+            if n > 1:
+                cell.alignment = Alignment(wrapText=True, vertical="top")
+                dim = ws.row_dimensions[row_idx]
+                dim.height = max(dim.height or 15, 15 * n)
+    if detail_rows:
+        _append_detail_sheet(wb, detail_rows, pdf_header=pdf_header)
     buf = io.BytesIO()
     wb.save(buf)
     wb.close()
