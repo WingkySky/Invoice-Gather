@@ -201,8 +201,9 @@ let _cachedRows = [];            // 缓存上一次成功加载的行
 let _cachedTotal = 0;
 let _cachedStats = null;
 let _statsSeq = 0;
+let appliedFilters = {};          // 唯一权威：只有点查询/回车/重置才会更新；load() 不再读 DOM 草稿
 
-function currentFilters(){
+function readFilterInputs(){
   return {
     keyword: document.getElementById('f_q').value.trim(),
     date_from: document.getElementById('f_from').value,
@@ -211,13 +212,21 @@ function currentFilters(){
   };
 }
 
-function doSearch(){ resetPageAndLoad(); }
+function currentFilters(){ return Object.assign({}, appliedFilters); }
+
+function doSearch(){
+  appliedFilters = readFilterInputs();
+  selectedIds.clear();             // 筛选边界变化：旧勾选不得带进新结果
+  setExp('');                      // 清掉跨筛选残留的「已导出 N 张」
+  syncSel();
+  resetPageAndLoad();
+}
 
 function resetFilters(){
   ['f_q','f_from','f_to'].forEach(id=>document.getElementById(id).value='');
   document.getElementById('searchTip').textContent = '';
   _cachedRows = []; _cachedTotal = 0; _cachedStats = null;
-  resetPageAndLoad();
+  doSearch();
 }
 function resetPageAndLoad(){ currentPage=1; load(); }
 
@@ -515,16 +524,9 @@ async function reconcile(dry){
   else { alert(r.msg || '启动失败'); }
 }
 
-// 统一搜索栏：回车即搜 + 输入时防抖自动搜索
-let _sbTimer = null;
+// 统一搜索栏：输入与日期选择只改草稿，回车/查询按钮/重置才提交筛选
 const _qEl = document.getElementById('f_q');
-_qEl.addEventListener('keydown', e=>{ if(e.key==='Enter'){ clearTimeout(_sbTimer); resetPageAndLoad(); } });
-_qEl.addEventListener('input', ()=>{
-  clearTimeout(_sbTimer);
-  _sbTimer = setTimeout(()=>{ currentPage=1; load(); }, 350);
-});
-document.getElementById('f_from').addEventListener('change', ()=>resetPageAndLoad());
-document.getElementById('f_to').addEventListener('change', ()=>resetPageAndLoad());
+_qEl.addEventListener('keydown', e=>{ if(e.key==='Enter'){ e.preventDefault(); doSearch(); } });
 
 /* ---- 批量改所属公司 ---- */
 function openAssignModal(){
@@ -601,6 +603,7 @@ function notifyHeight(){
 
 renderNav('invoices');
 initCrumb();
+appliedFilters = readFilterInputs();   // 初始条件在 initCrumb 之后取，确保带上 URL 的 company_id
 // 公司下钻：company_id 过滤直接读 URL 参数(window.__initCompanyId，由 initCrumb 设置)，不依赖下拉；
 // loadSelectors 仅加载「所属公司」列表供批量改所属公司弹窗使用，对列表过滤无影响。
 (async () => {
