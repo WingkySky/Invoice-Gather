@@ -13,7 +13,7 @@
 | 数据库（OLTP） | **openGauss**（生产）/ **PostgreSQL**（开发与测试基线） | Mulan PSL v2 / PostgreSQL License | 替代达梦/金仓；需自建运维与备份脚本 |
 | 数据库（OLAP） | **暂不引入**；先用 PG 物化视图/汇总表，量大再用 **Apache Doris** | Apache 2.0 | 少一个组件，后期可加 |
 | 后端 | **Java 21 OpenJDK + Spring Boot 3.x + MyBatis-Plus + Flowable 7** | Apache 2.0 | 与商业版一致（本来就开源） |
-| 前端 | **Vue 3 + Vite + Element Plus + ECharts** | MIT / Apache 2.0 | 一致 |
+| 前端 | **Vue 3 + Vite + Element Plus + ECharts**；后台壳自建，以开源中后台模板（MIT）为起点 | MIT / Apache 2.0 | 一致；不引入若依/低代码平台 |
 | 缓存 | **Valkey**（Redis 7.2 的 BSD 分支） | BSD-3-Clause | **替代 Redis 7.4+**（已改 RSALv2/SSPL） |
 | 消息 | **不引入 MQ**；用 Outbox 表 + 定时轮询；量大再上 **RocketMQ** | Apache 2.0 | 组件数减一 |
 | 工作流 | **Flowable 7 引擎 + bpmn-js 建模页**（或极简场景自研状态机） | Apache 2.0 / MIT | 官方可视化设计器为商业版，需自建 |
@@ -139,6 +139,19 @@
 ### 4.3 前端：全部 MIT/Apache，零成本
 
 Vue 3（MIT）、Vite（MIT）、TypeScript（Apache 2.0）、Element Plus（MIT）、Pinia（MIT）、Axios（MIT）、ECharts（Apache 2.0）、vxe-table（MIT，大表格）、bpmn-js（MIT，流程建模）、dayjs（MIT）。
+
+**后台管理壳：自建，不引入若依/低代码平台**（决策依据见 [ruoyi-fit-assessment.md](./ruoyi-fit-assessment.md)）。前端以开源中后台模板为起点二次开发，只保留布局、主题、基础组件，剥离演示页面与模板自带的权限实现：
+
+| 模板 | 许可证 | 选它的理由 | 需剥离的部分 |
+|---|---|---|---|
+| **vue-pure-admin** | MIT | 结构清晰、体积可控、TS 完整 | 演示页、mock、示例权限 |
+| **vue-element-plus-admin** | MIT | 与 Element Plus 贴合度高、表单/表格封装好 | 演示模块、示例路由 |
+| Vben Admin | MIT | 生态大、插件多 | 体量偏大，需裁剪 |
+| SoybeanAdmin | MIT | 主题与工程化现代 | 与 Element Plus 生态略有差异 |
+
+> 模板许可证以各仓库 `LICENSE` 为准（评估时均为 MIT），落地前复核。
+
+**壳的边界**（对应 ruoyi 评估文首"自建范围"6 项）：登录（含 TOTP 双因子）、用户/角色/菜单（前端动态路由由后端菜单树生成、按钮级权限码）、字典（`useDict`）、文件上传（`FileStorage` 接口 + SHA256 + 病毒扫描）、Excel 导出（流式 + 异步任务 + 水印 + 留痕）、审计表（哈希链 + 归档）。数据权限用 `sys_role_scope`（主体/部门/渠道/商社四维）+ 查询拦截器，**不做 SQL 字符串拼接**。
 
 **取舍**：放弃商业低代码/报表设计器，改为"模板 + 配置"驱动：结算单模板、发放模版、校验规则、审批流程都以文件/配置存在版本库中，改配置不发版。这比买低代码平台便宜，但要求业务方接受"模板文件"这种交付形态。
 
