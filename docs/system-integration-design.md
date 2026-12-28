@@ -9,7 +9,7 @@
 
 1. **五个工具不是五个产品，是同一条业务链上的五道工序**：明细清洗 → 平台模版 → 算费入库 → 单据出账 → 发票归集对账。当前它们各自完整、彼此不认识，靠人手在 Excel 之间搬运；两份 Excel 就是这条链的"人工总线"。
 2. **系统不该重写，应该"定总线 + 收口数据"**：以 `lhyg-tool`（NestJS + Prisma + React，已有 monorepo 与 core 分包先例）作为系统骨架，把 `template-converter` 的解析/映射/模版能力抽成包复用，把 `payment-build` 的单据生成逻辑服务化重写，把 `Invoice-Gather` 保留为独立 Python 服务做发票侧车，把 `TaxCalculatorWeb` 的计税引擎抽成纯函数复用。**不建议**把 Python 与零构建站点一起迁进 TS 工程。
-3. **真正的缺口不是功能，是"业务主键"**：现在"商社/企业/平台/我方主体/批次/发票"没有统一 ID，导致 2816 行台账里同一个平台有 32 种写法、`发票类目` 表头重名两次、对账差异记在自由文本备注里（882 种写法）。方案第一优先级是**主数据 + 批次（Batch）这个业务主键**，其余能力都挂在它上面。
+3. **真正的缺口不是功能，是"业务主键"**：现在"商社（客户企业）/平台/我方主体/批次/发票"没有统一 ID，导致 2816 行台账里同一个平台出现 32 种写法（实为不同费率阶段）、`发票类目` 表头重名两次、对账差异记在自由文本备注里（882 种写法）。方案第一优先级是**主数据 + 批次（Batch）这个业务主键**，其余能力都挂在它上面。
 4. **两条数据边界必须钉死**：公司业务库（SQL Server 2008 R2）除官方存储过程 `UpdateLHYGData_new` 外只读；系统自己的台账/发票/对账数据放**独立应用库**，与公司库物理隔离。
 5. **落地分 6 阶段，前两阶段不写业务功能只做数据底座**（主数据 → 台账化），第三阶段起才有"新功能"；每阶段都能独立交付并回退。
 
@@ -39,14 +39,13 @@
 
 | 实体 | 来源 sheet | 规模 | 说明 |
 |---|---|---|---|
-| 商社（合同/结算单元） | 灵工商社资料汇总·Sheet1 | **405 行**，编号唯一 | 13 列；`任务名称/服务内容` 空 220 行、`合同起止` 空 273 行 |
-| 客户企业（法人） | 总体代办·信息一览表 | **298 行** | 16 列；含行业、地区、渠道、现用平台、平台费率、开给客户/收平台的发票类型 |
+| 商社 = 客户企业（**同一实体**） | 灵工商社资料汇总·Sheet1（405 行，编号唯一）+ 总体代办·信息一览表（298 行） | **合并为一条主数据**，两表按编号/名称对齐 | 灵工表偏合同侧（13 列：费率、签约主体、任务、合同期）；一览表偏客户侧（16 列：行业、地区、渠道、现用平台、平台费率、发票类型）。`任务名称/服务内容` 空 220 行、`合同起止` 空 273 行 |
 | 我方服务主体 | 总体代办·公司信息查询 | **14 行**（含分公司） | 纳税人识别号、地址、电话、开户行、账号、发票类型、社保人数 |
 | 我方财务分工 | 总体代办·财务分工 | **25 行** | 主体 → 会计/岗位 → 负责事项（决定单据与发票的接收人） |
 | 发放事实（明细行级） | 总体代办·发放 | **2816 行 × 25 列** | 370 个发放日、197 个商社简称、6 个收款单位、32 种平台写法、7 个渠道、15 个部门 |
 | 交付物审批 | 总体代办·成果及合同审批 | **12 行** | 日期/发起时间/商社/需发起审批企业/成果内容/审批发起/盖章/发出 |
 
-> 注意：**商社 ≠ 客户企业**。信息一览表的 `备注` 里写着"博跃-安徽邦临、邦信"，说明一个法人可按项目/合同拆成多个商社（405 商社 vs 298 企业）。数据模型必须区分 `company`（法人）与 `merchant`（商社/合同单元），否则费率与开票主体会串。
+> 注意：**商社就是客户企业，不做两套主数据**。两张表是同一批客户的两个视图（合同视图 405 行 / 客户视图 298 行），差集是"待补录"清单而不是两类实体。统一落 `merchant` 一张表、以 `ssbh` 为主键，字段级用 `source`/`updated_at` 标记取自哪张表。备注里"博跃-安徽邦临、邦信"这类写法是同一客户的不同合同记录，不再引入 `company` 实体。
 
 ### 2.2 发放表字段语义（列 → 业务含义）
 
@@ -56,7 +55,7 @@
 | 收款单位 | **我方开票/收款主体**（友谊对外/友谊人力/南沙友谊/佛山友谊/国合咨询/外服人才） | 主数据 |
 | 收款金额 | 客户付给我方的金额（含服务费） | 应收 |
 | 税前金额 / 支出金额 | 个人税前合计 / 我方付给平台的金额 | 应付 |
-| 平台 | 服务商及主体、费率写进名字（如"身边云（腾石）5.7%"） | 主数据 |
+| 平台 | 服务商；名称后缀带费率标注（如"身边云（腾石）5.7%"），是**同一平台的不同费率阶段** | 主数据 |
 | 开票给客户 / 发票号 / 发票类目（第 1 个） | **销项**：我方 → 客户 | 发票 |
 | 平台申请开票 / 平台开票号 / 发票类目（第 2 个） | **进项**：平台 → 我方 | 发票 |
 | 入机 / 发放情况 | 是否已进公司系统 / 是否已发给个人 | 状态 |
@@ -64,7 +63,7 @@
 
 ### 2.3 数据质量问题（直接决定方案取舍）
 
-1. 平台 32 种写法混杂了平台方、落地主体与费率 → 必须拆成 `platform`（平台方）+ `platform_entity`（落地主体）+ `rate`。
+1. 平台 32 种写法混的是"同一平台 + 不同阶段费率/结算主体标注"（如"身边云（华新）""身边云（腾石）5.7%"）→ 归一为 `platform` 一条主数据，费率按**阶段/版本**记入 `platform_rate`（带生效区间），不为每种写法建实体。
 2. `发票类目` 表头重名两次、语义相反（销项/进项）→ 模型里必须显式 `direction`。
 3. 差异全靠自由文本（882 种"注意事项"）→ 需要结构化的 `recon_exception`（类型、金额差、原因、处理人）。
 4. 发票号里混入"同上""合并申请""2644…（同一笔3）" → 发票需支持 **1:N / N:1 关联**（一张发票对多行、多张发票凑一行）。
@@ -78,7 +77,7 @@
 
 ```
 ┌──────────── 主数据域（全流程共享，唯一真相）────────────┐
-│ 我方主体 · 客户企业 · 商社 · 任务 · 平台/主体/费率 · 税源地 · 部门 · 财务分工 │
+│ 我方主体 · 商社（客户企业）· 任务 · 平台 + 费率阶段 · 税源地 · 部门 · 财务分工 │
 └───────────────────────────┬────────────────────────────┘
                             │
 [业务部月度明细]             ▼
@@ -179,7 +178,7 @@ draft ──清洗通过──► cleaned ──生成模版──► templated 
 lhyg-tool/
 ├─ src/core/                (@lhyg/core，已有：类型/端口/注册表/校验/管线)
 ├─ packages/
-│  ├─ domain/               (@lhyg/domain 新建：商社/企业/平台/批次/发票 的纯 TS 类型与不变量)
+│  ├─ domain/               (@lhyg/domain 新建：商社(客户企业)/平台+费率阶段/批次/发票 的纯 TS 类型与不变量)
 │  ├─ template-kit/         (@lhyg/template-kit 新建：从 template-converter 抽出的 parser/mapping/clean/kb/templates/export)
 │  └─ tax-engine/           (@lhyg/tax-engine 新建：从 TaxCalculatorWeb 抽出的纯计算函数，无 DOM)
 ├─ server/src/
@@ -210,11 +209,10 @@ lhyg-tool/
 ```mermaid
 erDiagram
   SERVICE_ENTITY ||--o{ MERCHANT : "签约主体"
-  COMPANY ||--o{ MERCHANT : "拆分为"
   MERCHANT ||--o{ MERCHANT_TASK : "任务/服务内容"
-  PLATFORM ||--o{ PLATFORM_ENTITY : "落地主体"
-  PLATFORM_ENTITY ||--o{ BATCH : "承接发放"
-  MERCHANT ||--o{ BATCH : ""
+  MERCHANT ||--o{ BATCH : "结算对象"
+  PLATFORM ||--o{ PLATFORM_RATE : "费率阶段/版本"
+  PLATFORM ||--o{ BATCH : "承接发放"
   SERVICE_ENTITY ||--o{ BATCH : "收款主体"
   BATCH ||--o{ BATCH_ITEM : "明细行"
   BATCH ||--o{ BATCH_EVENT : "状态时间线"
@@ -234,21 +232,22 @@ erDiagram
 | 表 | 关键字段 | 来源 |
 |---|---|---|
 | `service_entity` 我方主体 | `code`(友谊对外/友谊人力/南沙友谊/佛山友谊/国合咨询/外服人才)、`full_name`、`tax_id`、`address`、`phone`、`bank_name`、`bank_account`、`invoice_kinds`、`is_branch`、`parent_code`、`accountant`、`accountant_scope` | 公司信息查询 + 财务分工 |
-| `company` 客户企业 | `id`、`name`、`short_name`、`industry`、`segment`、`company_type`、`region`、`dept`、`channel`、`default_platform_id`、`sales_invoice_kind`、`purchase_invoice_kind`、`contract_rate`、`scene`、`note` | 信息一览表 |
-| `merchant` 商社 | `ssbh`(7 位编号，**与公司库 dbo.ssb 同键**)、`short_name`、`full_name`、`tax_id`、`biz_type_l1/l2`、`contract_rate`、`sign_entity_code`、`channel`、`dept`、`contract_start/end`、`company_id`(可空) | 灵工商社资料汇总 + `ssb` 实时校对 |
+| `merchant` 商社（= 客户企业，同一实体） | `ssbh`(7 位编号，**与公司库 dbo.ssb 同键**)、`short_name`、`full_name`、`tax_id`、`biz_type_l1/l2`、`industry`、`segment`、`company_type`、`region`、`dept`、`channel`、`contract_rate`、`sign_entity_code`、`contract_start/end`、`default_platform_code`、`sales_invoice_kind`、`purchase_invoice_kind`、`scene`、`note`、`source` | 灵工商社资料汇总 **与** 信息一览表合并进同一行 + `ssb` 实时校对 |
 | `merchant_task` 任务 | `merchant_ssbh`、`task_code`(对应 `lhygtask.id`)、`task_name`、`service_content`、`active` | 灵工商社资料汇总 + `lhygtask` |
-| `platform` 平台方 | `code`、`name`(身边云/移步到岗/爱信客/奥塞斯/自营/接力/商加/卓粤/芯玑…) | 发放表 + `wfzlb(lxbh='02')` |
-| `platform_entity` 落地主体 | `platform_id`、`entity_name`(天津雅钧/河南达丰源/…)、`rate`、`flat_fee`、`tax_source_code`、`active` | 发放表 + `wfzlb`/`cspz` |
+| `platform` 平台 | `code`、`name`(身边云/移步到岗/爱信客/奥塞斯/自营/接力/商加/卓粤/芯玑…)、`settle_entity`(结算主体，如天津雅钧/河南达丰源，仅展示字段)、`aliases`(JSON：把 32 种台账写法映射到本平台)、`tax_source_code`、`active` | 发放表 + `wfzlb(lxbh='02')` |
+| `platform_rate` 平台费率阶段 | `platform_code`、`stage`(阶段/版本，如 `2026H1`)、`rate`、`flat_fee`、`effective_from`、`effective_to`、`note`、`source` | 信息一览表 + 台账写法后缀（"身边云（腾石）5.7%"） |
 | `tax_source` 税源地 | `code`、`name` | `cspz(lbbh='0201')` |
 | `payee` 收款个人 | `id_card_hash`(唯一)、`name`、`phone`、`bank_name`、`bank_account_enc`、`bank_city`、`first_seen` | 批次明细汇总 |
 
 > `merchant.ssbh` 直接采用公司库的 7 位商社编号作为主键，是**整套系统的锚点**（发放表、导入模板、结算单、任务清单全都用它）。
+> 平台只保留一张主数据表：写法差异进 `platform.aliases`，费率差异进 `platform_rate` 的阶段记录，**不为每种标注建实体**。
+> `platform_rate` 仅用于预估与对账核对，**不参与官方算费**（见 R1）。
 
 **业务域**
 
 | 表 | 关键字段 | 说明 |
 |---|---|---|
-| `batch` 结算批次 | `id`、`batch_no`（`{yyyymm}-{ssbh}-{platform_code}-{seq}`）、`ym`、`merchant_ssbh`、`service_entity_code`、`platform_entity_id`、`channel`、`dept`、`status`、`gross_amount`、`net_amount`、`payable_amount`、`receivable_amount`、`currency`、`created_by`、`created_at` | 系统的核心业务对象；一次"某商社某月某平台的结算" |
+| `batch` 结算批次 | `id`、`batch_no`（`{yyyymm}-{ssbh}-{platform_code}-{seq}`）、`ym`、`merchant_ssbh`、`service_entity_code`、`platform_code`、`platform_rate_id`、`channel`、`dept`、`status`、`gross_amount`、`net_amount`、`payable_amount`、`receivable_amount`、`currency`、`created_by`、`created_at` | 系统的核心业务对象；一次"某商社某月某平台的结算" |
 | `batch_item` 明细 | `batch_id`、`row_no`、`payee_id`、`name`、`id_card_masked`、`task_code`、`tax_source_code`、`job`、`gross`(税前)、`tax`(个税)、`insurance`(商保)、`net`(实发)、`note`、`stage_status`(draft/valid/error)、`import_status`、`import_error` | 与 lhyg 导入 16 列一一对应 |
 | `batch_event` | `batch_id`、`from_status`、`to_status`、`actor`、`at`、`payload` | 状态时间线，只追加 |
 | `document` 交付物 | `batch_id`、`kind`(disburse_template/settlement/acceptance)、`platform_key`、`file_path`、`sha256`、`generated_at`、`generated_by`、`params` | 生成即可复现（保存参数快照） |
@@ -280,7 +279,7 @@ service_fee  服务费     = 只由官方存储过程给出，系统只存不推
 
 | # | 模块 | 来源 | 处理方式 | 影响仓库 | 验收点 |
 |---|---|---|---|---|---|
-| M1 | 主数据服务（商社/企业/主体/平台/税源地/任务） | 两份 Excel + 公司库只读 | **新建** | lhyg-tool（新增 `masterdata`）、template-converter（改为调 API） | 405 商社 / 298 企业 / 32 平台写法可归并查询；与 `ssb`/`wfzlb`/`cspz` 差异报表为 0 或已登记 |
+| M1 | 主数据服务（商社=客户企业 / 我方主体 / 平台+费率阶段 / 税源地 / 任务） | 两份 Excel + 公司库只读 | **新建** | lhyg-tool（新增 `masterdata`）、template-converter（改为调 API） | 两表合并后单一客户主数据可查（405 ∪ 298，差集为补录待办）；32 种平台写法 100% 映射到"某平台 + 某费率阶段"，平台主数据 ≈ 10 条；与 `ssb`/`wfzlb`/`cspz` 差异报表为 0 或已登记 |
 | M2 | 明细接入与清洗 | template-converter `core/parser|mapping|clean` | **抽包复用**（`@lhyg/template-kit`） | template-converter、lhyg-tool | 同一份输入，浏览器与服务端产出逐格一致（沿用现有 224 产物基线） |
 | M3 | 个税测算 | TaxCalculatorWeb `tax-engine.js`/`social-insurance.js` | **抽纯函数复用**（`@lhyg/tax-engine`） | TaxCalculatorWeb、lhyg-tool | 抽样 20 组数据，站点结果与服务端结果一致；结果带政策版本号与核查状态 |
 | M4 | 发放模版生成 | template-converter `core/templates` + `core/export` | **抽包复用** | 同上 | 五种平台模版由批次生成，产出与人工导出逐格一致 |
@@ -302,11 +301,11 @@ service_fee  服务费     = 只由官方存储过程给出，系统只存不推
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/api/v1/master/merchants?q=&dept=&channel=` | 商社检索（含费率、签约主体、任务数） |
+| GET | `/api/v1/master/merchants?q=&dept=&channel=` | 商社（客户）检索（含费率、签约主体、任务数） |
 | GET | `/api/v1/master/merchants/:ssbh` | 商社详情 + 任务清单 |
-| POST | `/api/v1/master/merchants/import` | 上传《灵工商社资料汇总》增量合并（**不删除**既有） |
-| GET | `/api/v1/master/companies` | 客户企业（含渠道、平台费率、发票类型） |
-| GET | `/api/v1/master/platforms` | 平台 + 落地主体 + 费率（合并公司库实时值与 Excel overlay） |
+| POST | `/api/v1/master/merchants/import` | 上传两份 Excel 增量合并进同一客户主数据（**不删除**既有） |
+| GET | `/api/v1/master/platforms` | 平台清单 + 当前费率阶段（合并公司库实时值与 Excel overlay） |
+| GET | `/api/v1/master/platforms/:code/rates` | 某平台的费率阶段/版本历史（按生效区间） |
 | GET | `/api/v1/master/service-entities` | 我方主体（含开票信息与会计） |
 | GET | `/api/v1/master/drift` | **双源差异报表**（公司库 vs 本地主数据） |
 
@@ -314,7 +313,7 @@ service_fee  服务费     = 只由官方存储过程给出，系统只存不推
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| POST | `/api/v1/batches` | 建批次（`ym` + `ssbh` + `platform_entity_id` + `service_entity_code`） |
+| POST | `/api/v1/batches` | 建批次（`ym` + `ssbh` + `platform_code` + `service_entity_code`，费率按阶段自动取值） |
 | POST | `/api/v1/batches/:id/items/import` | 上传明细（xlsx/csv/pdf），服务端清洗 → 逐行状态 |
 | GET | `/api/v1/batches/:id` | 批次详情（含明细分页、状态、金额汇总） |
 | PATCH | `/api/v1/batches/:id/items/:rowNo` | 修正单行（保留修改痕迹） |
@@ -366,17 +365,17 @@ POST {IG}/api/invoices/{id}/external-ref                  → 打批次标签
 
 | 字段类别 | 权威源 | 冲突处理 |
 |---|---|---|
-| 商社编号/税号/业务类型 | 公司库 `ssb` | 以库为准，Excel 只做展示名补充 |
+| 商社（客户企业）编号/税号/业务类型 | 公司库 `ssb` | 以库为准，Excel 只做展示名补充；两表合并进同一 `merchant` 行 |
 | 签约费率 | 公司库（`lghtfl`/`lgfyms`）+ Excel 签约费率 | 库为准；差异进 `master/drift` 报表，人工确认后写 overlay |
+| 客户属性（行业/地区/发票类型/渠道/部门/合同期） | 信息一览表 + 灵工汇总 | 两表本源相同，直接合并写入同一 `merchant`；缺失项进补录清单 |
 | 签约我方主体 | Excel（库字段是否具备需**只读查询核实**） | 未核实前以 Excel 为唯一源，标注 `source=excel` |
-| 渠道 / 所属部门 / 合同起止 | Excel | Excel 为准，允许系统内维护 |
-| 平台名称/落地主体/费率 | 公司库 `wfzlb` + 台账 32 种写法 | 建别名表（`platform_alias`），把 32 种写法映射到 ~10 个平台 |
+| 平台 / 费率阶段 | 公司库 `wfzlb` + 台账 32 种写法 | 平台只建 ~10 条主数据；写法差异进 `platform.aliases`，费率差异进 `platform_rate` 的阶段记录，**不新建实体** |
 | 任务清单 / 服务内容 | 公司库 `lhygtask` + Excel | 库为准（导入强校验依赖它），Excel 补 `service_content` |
 
 实现要点：
 1. 每条主数据带 `source`（`db` / `excel` / `manual`）与 `updated_at`，页面上可一眼看出"这条哪来的"。
 2. 提供 `/api/v1/master/drift`，把"库有 Excel 无 / Excel 有库无 / 字段值不同"三类差异列成待办，而不是靠人定期对表。
-3. `platform_alias` 别名表是必须的：`身边云（华新）`、`身边云（晨景）`、`身边云（谷雨）`、`身边云（腾石）5.7%` 属于同一平台方的不同落地主体，靠字符串匹配永远对不齐。
+3. **写法归一不靠建实体**：`platform.aliases` 只承担"台账写法 → 平台 key"的映射（`身边云（华新）`、`身边云（腾石）5.7%` → 同一个 `platform`），费率差异落 `platform_rate` 的 `stage` + 生效区间。主数据条数不随写法增长，维护量恒定。
 
 ---
 
@@ -400,16 +399,16 @@ POST {IG}/api/invoices/{id}/external-ref                  → 打批次标签
 > 原则：**先把数据收口，再连流程，最后做自动化**。每阶段独立可交付、可回退，且不阻塞日常业务（Excel 通道全程保留）。
 
 ### 阶段 0 —— 主数据底座（M1）
-- **做什么**：主数据表 + 导入器（两份 Excel）+ 双源差异报表 + 平台别名归并；`template-converter` 知识库改为"从服务端拉取 + 本地缓存"。
-- **产出**：405 商社 / 298 企业 / 14 主体 / 平台归并表可查；`/master/drift` 报表。
-- **验收**：任取 10 个商社，人工比对 Excel 与服务端一致；32 种平台写法 100% 有归并归属。
+- **做什么**：主数据表（商社一张表合并两源）+ 导入器（两份 Excel）+ 双源差异报表 + 平台写法归一与费率阶段表；`template-converter` 知识库改为"从服务端拉取 + 本地缓存"。
+- **产出**：客户主数据（405 ∪ 298，单一表）/ 我方主体 14 / 平台 ~10 条 + 费率阶段记录可查；`/master/drift` 报表。
+- **验收**：任取 10 个商社，人工比对 Excel 与服务端一致；32 种平台写法 100% 能落到"某平台 + 某费率阶段"，平台条数不随写法增加。
 - **风险**：Excel 与公司库不一致时的"谁说了算"→ 阶段 0 只出报表，不改库、不自动覆盖。
 
 ### 阶段 1 —— 台账化（M9 前半 + 批次模型）
 - **做什么**：`batch`/`batch_item` 落地；把《发放》2816 行历史数据导入为批次 + 明细；提供批次看板与 Excel 导出（保持现有工作习惯）。
 - **产出**：历史台账可在系统内按年月/商社/部门查询汇总，金额口径与 Excel 一致。
 - **验收**：按月合计金额与原 Excel 逐月对齐（分位一致，允许 0.02 容差并登记差异）。
-- **风险**：历史数据字段缺失（无平台主体、无任务）→ 允许 `unknown` 值 + 待补录清单，不做虚假补全。
+- **风险**：历史数据字段缺失（无平台或费率阶段、无任务）→ 允许 `unknown` 值 + 待补录清单，不做虚假补全。
 
 ### 阶段 2 —— 明细接入 + 模版生成（M2/M4 + C 工序）
 - **做什么**：抽 `@lhyg/template-kit`；批次明细上传 → 清洗 → 校验 → 生成平台模版并落档。
@@ -468,17 +467,18 @@ POST {IG}/api/invoices/{id}/external-ref                  → 打批次标签
 
 | Excel 列 | 目标表.字段 |
 |---|---|
-| 灵工·商社编号 | `merchant.ssbh` |
+| 灵工·商社编号 | `merchant.ssbh`（客户主键，唯一） |
 | 灵工·商社简称/全称 | `merchant.short_name` / `full_name` |
-| 灵工·纳税人识别号 | `merchant.tax_id`（与 `company.tax_id` 交叉校验） |
+| 灵工·纳税人识别号 | `merchant.tax_id` |
 | 灵工·签约费率 | `merchant.contract_rate` |
-| 灵工·签约友谊公司主体 | `service_entity.code`（经别名归一） |
+| 灵工·签约友谊公司主体 | `service_entity.code`（经名称归一） |
 | 灵工·任务名称/服务内容 | `merchant_task.task_name` / `service_content` |
 | 灵工·渠道/所属部门/合同起止 | `merchant.channel` / `dept` / `contract_start|end` |
-| 总办·信息一览表·平台费率 | `platform_entity.rate`（需与 `wfzlb` 比对） |
-| 总办·信息一览表·开给客户的发票类型 | `company.sales_invoice_kind` |
+| 一览表·公司名称/简称/行业/地区 | `merchant.full_name` / `short_name` / `industry` / `region`（与灵工表**同一行**合并） |
+| 一览表·现使用平台 / 平台费率 | `merchant.default_platform_code` + `platform_rate.rate`（按阶段，与 `wfzlb` 比对） |
+| 一览表·开给客户的发票类型 | `merchant.sales_invoice_kind` |
 | 总办·发放·收款单位 | `batch.service_entity_code` |
-| 总办·发放·平台 | `platform` + `platform_entity`（别名归并） |
+| 总办·发放·平台 | `platform`（写法经 `aliases` 归一，不建新实体）；费率差异落 `platform_rate` 阶段 |
 | 总办·发放·发票号（第 1 个类目侧） | `invoice(direction=sales).invoice_no` |
 | 总办·发放·平台开票号 | `invoice(direction=purchase).invoice_no` |
 | 总办·发放·注意事项 | `recon_exception.note`（并尝试归枚举） |
@@ -490,10 +490,10 @@ POST {IG}/api/invoices/{id}/external-ref                  → 打批次标签
 
 | 术语 | 含义 |
 |---|---|
-| 商社 | 合同/结算单元，7 位编号，对应公司库 `dbo.ssb` |
-| 客户企业 | 法人主体，一个法人可拆多个商社 |
+| 商社（客户企业） | **同一实体**：7 位编号，对应公司库 `dbo.ssb`；既是合同/结算单元，也是客户档案 |
 | 我方主体 | 收款与开票的友谊系公司（含分公司） |
-| 平台 / 落地主体 | 灵工服务商（身边云等）/ 其实际承接结算的公司（天津雅钧等） |
+| 平台 | 灵工服务商（身边云、移步到岗、爱信客…），一条主数据 |
+| 费率阶段 | 同一平台在不同阶段/版本的费率（`platform_rate`），台账里的"身边云（腾石）5.7%"即某个阶段 |
 | 批次 | 某商社 + 某月 + 某平台的一次结算，系统主键 |
 | 入机 | 把发放数据写入公司业务库（官方存储过程） |
 | 销项 / 进项 | 我方→客户的发票 / 平台→我方的发票 |
